@@ -395,18 +395,20 @@ def main():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 
     inspect = False
+    app: wx.App
+    inspection_tool: t.Callable[[], t.Any] | None = None
     if inspect is True:  # type: ignore[reportUnnecessaryComparison]
         import wx.lib.mixins.inspection as wit
 
         app = wit.InspectableApp()
+        inspection_tool = wit.InspectionTool  # type: ignore[reportPrivateImportUsage]
     else:
-        wit = None
         app = wx.App(False)
 
     frame = ConstructGalleryFrame(None)
     frame.Show(True)
-    if wit is not None:
-        wit.InspectionTool().Show()
+    if inspection_tool is not None:
+        inspection_tool().Show()
     app.MainLoop()
 
 

@@ -389,7 +389,7 @@ class WxObjRendererHelper_Default:
         renderer.RenderText(obj_str, 0, rect, dc, state)
         return True
 
-    def get_mode(self) -> int:
+    def get_mode(self) -> dv.DataViewCellMode:
         return dv.DATAVIEW_CELL_EDITABLE
 
     def activate_cell(
@@ -434,7 +434,7 @@ class WxObjRendererHelper_Flag(WxObjRendererHelper_Default):
         native_renderer.DrawCheckBox(win, dc, rect, flags)
         return True
 
-    def get_mode(self) -> int:
+    def get_mode(self) -> dv.DataViewCellMode:
         return dv.DATAVIEW_CELL_ACTIVATABLE
 
     def activate_cell(
