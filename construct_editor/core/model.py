@@ -82,6 +82,8 @@ class ConstructEditorModel:
             self.root_entry.visible_row = True
             return [self.root_entry]
 
+        entry.clear_inactive_visible_rows()
+
         if entry.subentries is None:
             return []
 
