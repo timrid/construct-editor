@@ -179,7 +179,7 @@ exclude = [
 # Valid values: "error", "warn", "ignore"
 [tool.ty.rules]
 invalid-argument-type = "ignore"
-unresolved-attribute = "ignore"
+missing-attribute = "ignore"
 unused-type-ignore-comment = "ignore"
 
 [tool.ty.terminal]

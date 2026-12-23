@@ -406,7 +406,7 @@ def main():
     frame = ConstructGalleryFrame(None)
     frame.Show(True)
     if wit is not None:
-        wit.InspectionTool().Show()
+        wit.InspectionTool().Show()  # type: ignore[reportPrivateImportUsage]
     app.MainLoop()
 
 
