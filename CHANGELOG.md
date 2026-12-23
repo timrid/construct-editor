@@ -3,6 +3,9 @@
 ## UNRELEASED
 **Bugfixes:**
 - Fixed collapsed entries unexpectedly expanding after editing another entry when their hidden children were still expanded.
+- Fixed a bug where changing a value that decides the active branch of a `cs.IfThenElse` or `cs.Switch` (e.g. a `choice` field) made building fail, because the object of the old branch was kept. The object is now replaced by a zeroed object of the new branch; undo restores the original.
+
+-------------------------------------------------------------------------------
 
 ## [0.2.0] - 2026-07-30
 **Breaking changes:**
@@ -158,9 +161,9 @@ Enhanced ConstructEditor:
 ## [0.0.10] - 2021-07-16
 Enhanced ConstructEditor:
 - the enter key (in the number block) can be used to finish editing a construct entry
-- added `cs.FixedSized` #8 
-- changed `cs.Timestamp` a little bit #10 
-- fixed wrong Byte-Position in constructs with nested streams #9 
+- added `cs.FixedSized` #8
+- changed `cs.Timestamp` a little bit #10
+- fixed wrong Byte-Position in constructs with nested streams #9
 
 -------------------------------------------------------------------------------
 ## [0.0.9] - 2021-06-27
