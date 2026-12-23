@@ -3,6 +3,7 @@
 ## UNRELEASED
 **Bugfixes:**
 - Fixed collapsed entries unexpectedly expanding after editing another entry when their hidden children were still expanded.
+- Fixed a bug where an IfThenElse construct would throw an "invalid item" error upon editing an item.
 
 ## [0.2.0] - 2026-07-30
 **Breaking changes:**

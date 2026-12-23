@@ -293,6 +293,18 @@ class EntryConstruct(object):
     def visible_row(self, val: bool):
         self._visible_row = val
 
+    def clear_inactive_visible_rows(self) -> None:
+        pass
+
+    def _clear_visible_rows(self) -> None:
+        self.visible_row = False
+        self.clear_inactive_visible_rows()
+
+        subentries = self.subentries
+        if subentries is not None:
+            for subentry in subentries:
+                subentry._clear_visible_rows()
+
     # default "get_visible_row_entry" #########################################
     def get_visible_row_entry(self) -> EntryConstruct | None:
         """
@@ -416,6 +428,9 @@ class EntrySubconstruct(EntryConstruct):
     @property
     def subentries(self) -> List[EntryConstruct] | None:
         return self.subentry.subentries
+
+    def clear_inactive_visible_rows(self) -> None:
+        self.subentry.clear_inactive_visible_rows()
 
     # pass throught "obj_view_settings" to subentry ###########################
     @property
@@ -679,9 +694,15 @@ class EntryIfThenElse(EntryConstruct):
     def subentries(self) -> List[EntryConstruct] | None:
         subentry = self._get_subentry()
         if subentry is None:
-            return self._subentries
+            return []
         else:
             return subentry.subentries
+
+    def clear_inactive_visible_rows(self) -> None:
+        subentry = self._get_subentry()
+        for branch in self._subentries:
+            if branch is not subentry:
+                branch._clear_visible_rows()
 
     @property
     def obj_view_settings(self) -> ObjViewSettings:
@@ -777,9 +798,15 @@ class EntrySwitch(EntryConstruct):
     def subentries(self) -> List[EntryConstruct] | None:
         subentry = self._get_subentry()
         if subentry is None:
-            return self._subentries
+            return []
         else:
             return subentry.subentries
+
+    def clear_inactive_visible_rows(self) -> None:
+        subentry = self._get_subentry()
+        for branch in self._subentries:
+            if branch is not subentry:
+                branch._clear_visible_rows()
 
     @property
     def obj_view_settings(self) -> ObjViewSettings:
