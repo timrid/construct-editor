@@ -717,7 +717,8 @@ class HexEditorGrid(Grid.Grid):
         # get height of a the biggest char of the font
         dc = wx.MemoryDC()
         dc.SetFont(self._table.font)
-        (char_width, char_height) = dc.GetTextExtent("M")
+        char_size = dc.GetTextExtent("M")
+        char_width, char_height = char_size.width, char_size.height
         self.SetDefaultRowSize(char_height + 2)
 
         # settings for each column
@@ -762,14 +763,15 @@ class HexEditorGrid(Grid.Grid):
     def _on_range_selecting_mouse(self, event):
         """Change selection from a rectangular block to a range between two indexes"""
         # get the first selected item
-        row1, col1 = self.GetGridCursorCoords()
+        coords = self.GetGridCursorCoords()
+        row1, col1 = coords.GetRow(), coords.GetCol()
 
         # get the current mouse position
-        x, y = self.CalcUnscrolledPosition(
+        pos = self.CalcUnscrolledPosition(
             self.GetGridWindow().ScreenToClient(wx.GetMousePosition())
         )
-        row2 = self.YToRow(y)
-        col2 = self.XToCol(x)
+        row2 = self.YToRow(pos.y)
+        col2 = self.XToCol(pos.x)
 
         idx1 = self._table.get_byte_idx(row1, col1)
         idx2 = self._table.get_byte_idx(row2, col2)
@@ -782,7 +784,8 @@ class HexEditorGrid(Grid.Grid):
         if sel0 is None:
             return  # nothing is currently selected
 
-        cursor_row, cursor_col = self.GetGridCursorCoords()
+        coords = self.GetGridCursorCoords()
+        cursor_row, cursor_col = coords.GetRow(), coords.GetCol()
         cursor_idx = self._table.get_byte_idx(cursor_row, cursor_col)
 
         if sel1 is None:

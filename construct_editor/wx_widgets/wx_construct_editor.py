@@ -22,6 +22,8 @@ from construct_editor.wx_widgets.wx_obj_view import (
     create_obj_renderer_helper,
 )
 
+_FourInts: t.TypeAlias = t.Tuple[int, int, int, int]
+
 
 @dataclasses.dataclass
 class ValueFromEditorCtrl:
@@ -54,12 +56,13 @@ class ObjectRenderer(dv.DataViewCustomRenderer):
             raise ValueError("`entry_renderer_helper` not set")
         return self.entry_renderer_helper.get_size(self)
 
-    def Render(self, cell: wx.Rect, dc: wx.DC, state: int) -> bool:
+    def Render(self, cell: wx.Rect | _FourInts, dc: wx.DC, state: int) -> bool:
         if self.entry_renderer_helper is None:
             raise ValueError("`entry_renderer_helper` not set")
-        return self.entry_renderer_helper.render(self, cell, dc, state)
+        rect = cell if isinstance(cell, wx.Rect) else wx.Rect(*cell)
+        return self.entry_renderer_helper.render(self, rect, dc, state)
 
-    def GetMode(self) -> int:
+    def GetMode(self) -> dv.DataViewCellMode:
         """
         Return the mode.
         - dv.DATAVIEW_CELL_INERT:
@@ -102,7 +105,7 @@ class ObjectRenderer(dv.DataViewCustomRenderer):
 
     def ActivateCell(
         self,
-        cell: wx.Rect,
+        cell: wx.Rect | _FourInts,
         model: dv.DataViewModel,
         item: dv.DataViewItem,
         col: int,
@@ -110,7 +113,8 @@ class ObjectRenderer(dv.DataViewCustomRenderer):
     ) -> bool:
         if self.entry_renderer_helper is None:
             raise ValueError("`entry_renderer_helper` not set")
-        return self.entry_renderer_helper.activate_cell(self, cell, model, item, col, mouseEvent)
+        rect = cell if isinstance(cell, wx.Rect) else wx.Rect(*cell)
+        return self.entry_renderer_helper.activate_cell(self, rect, model, item, col, mouseEvent)
 
     # The HasEditorCtrl, CreateEditorCtrl and GetValueFromEditorCtrl
     # methods need to be implemented if this renderer is going to
@@ -120,11 +124,12 @@ class ObjectRenderer(dv.DataViewCustomRenderer):
     def HasEditorCtrl(self):
         return True
 
-    def CreateEditorCtrl(self, parent, labelRect: wx.Rect, value: EntryConstruct) -> WxObjEditor:
-        view_settings = value.obj_view_settings
+    def CreateEditorCtrl(self, parent: wx.Window, labelRect: wx.Rect | _FourInts, value: t.Any) -> WxObjEditor:
+        view_settings = t.cast("EntryConstruct", value).obj_view_settings
         editor: WxObjEditor = create_obj_editor(parent, view_settings)
-        editor.SetPosition(labelRect.GetPosition())
-        editor.SetSize(labelRect.GetSize())
+        rect = labelRect if isinstance(labelRect, wx.Rect) else wx.Rect(*labelRect)
+        editor.SetPosition(rect.GetPosition())
+        editor.SetSize(rect.GetSize())
         return editor
 
     def GetValueFromEditorCtrl(self, editor: wx.Window) -> ValueFromEditorCtrl:
@@ -189,7 +194,7 @@ class WxConstructEditorModel(dv.PyDataViewModel, ConstructEditorModel):
     # #################################################################################################################
     # dv.PyDataViewModel Interface ####################################################################################
     # #################################################################################################################
-    def GetChildren(self, item: dv.DataViewItem, children: t.List[dv.DataViewItem]) -> int:
+    def GetChildren(self, item: dv.DataViewItem, children: dv.DataViewItemArray) -> int:
         # The view calls this method to find the children of any node in the
         # control. There is an implicit hidden root node, and the top level
         # item(s) should be reported as children of this node. A List view

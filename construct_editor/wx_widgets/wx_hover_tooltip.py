@@ -43,7 +43,8 @@ def _get_text_ctrl_size(
     """
     wrapped_text = wx.lib.wordwrap.wordwrap(text, max_text_width, dc)
 
-    content_width, full_content_height = dc.GetMultiLineTextExtent(wrapped_text)
+    text_size = dc.GetMultiLineTextExtent(wrapped_text)
+    content_width, full_content_height = text_size.width, text_size.height
     # a single word that is on its own wider than `max_text_width` is
     # broken at a character boundary by `wordwrap()`, but the resulting
     # width still needs to be clamped here just in case
@@ -217,7 +218,9 @@ class WxHoverToolTip:
         `text` at the same `anchor_screen_rect` (ie. the currently-shown or
         still-pending content) is a no-op.
         """
-        new_state = _HoverState(text, wx.Rect(anchor_screen_rect))
+        # Make a copy of the anchor rect to avoid accidental mutations
+        copied_anchor_screen_rect = wx.Rect(anchor_screen_rect.GetPosition(), anchor_screen_rect.GetSize())
+        new_state = _HoverState(text, copied_anchor_screen_rect)
 
         # If the new state is identical to either the current or pending state,
         # don't reset the show timer (which would restart the delay) or
@@ -306,7 +309,8 @@ class WxHoverToolTip:
         # the new pending target's show delay elapses.
         if self._pending_state is None and self._current_state is not None:
             # Create a new `wx.Rect`, because `wx.Rect.Union()` will mutate the rect
-            relevant_rect = wx.Rect(self._current_state.anchor_screen_rect)
+            anchor_rect = self._current_state.anchor_screen_rect
+            relevant_rect = wx.Rect(anchor_rect.GetPosition(), anchor_rect.GetSize())
             try:
                 if self._popup is not None and self._popup.IsShown():
                     relevant_rect = relevant_rect.Union(self._popup.GetScreenRect())
