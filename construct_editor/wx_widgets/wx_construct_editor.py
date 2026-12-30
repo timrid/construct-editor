@@ -363,6 +363,7 @@ class WxConstructEditor(wx.Panel, ConstructEditor):
 
             # clear the dvc.
             # unfortunately the selection and expanded items get lost... so we have to save and restore it manually
+            self._model.reset_visible_rows()
             self._model.Cleared()
             self._refresh_status_bar(None)
 

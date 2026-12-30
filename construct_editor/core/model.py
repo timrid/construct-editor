@@ -60,6 +60,9 @@ class ConstructEditorModel:
         # List with all entries that have the list view enabled
         self.list_viewed_entries: t.List[EntryConstruct] = []
 
+        # All entries that got visible since the last call of `reset_visible_rows`
+        self._shown_entries: t.List[EntryConstruct] = []
+
         self.command_processor = CommandProcessor(max_commands=10)
 
     @abc.abstractmethod
@@ -94,8 +97,23 @@ class ConstructEditorModel:
                 continue
 
             children.append(subentry)
-            subentry.visible_row = True
+            if not subentry.visible_row:
+                subentry.visible_row = True
+                self._shown_entries.append(subentry)
         return children
+
+    def reset_visible_rows(self) -> None:
+        """
+        Mark all rows below the root as not visible.
+
+        This has to be called by the view right before it rebuilds its rows.
+        `get_children` then marks the rows that are really shown. Otherwise
+        entries would stay visible, although they are not part of the view
+        anymore (eg. the previous branch of an `IfThenElse`).
+        """
+        for entry in self._shown_entries:
+            entry.visible_row = False
+        self._shown_entries.clear()
 
     def is_container(self, entry: EntryConstruct) -> bool:
         """

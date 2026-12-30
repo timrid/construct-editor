@@ -3,6 +3,7 @@
 ## UNRELEASED
 **Bugfixes:**
 - Fixed collapsed entries unexpectedly expanding after editing another entry when their hidden children were still expanded.
+- Fixed an "invalid item" error when editing an item below an `IfThenElse`, `Switch`, `Select`, `Optional` or `FocusedSeq`.
 
 ## [0.2.0] - 2026-07-30
 **Breaking changes:**
