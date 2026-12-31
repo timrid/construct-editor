@@ -132,14 +132,6 @@ class CommandProcessor:
         self._history.clear()
         self._current_command_idx = None
 
-    def get_done_commands(self) -> t.List[Command]:
-        """
-        Returns all commands that are currently in effect (done and not undone).
-        """
-        if self._current_command_idx is None:
-            return []
-        return self._history[: self._current_command_idx + 1]
-
     def get_current_command(self) -> Command | None:
         """
         Returns the current command.

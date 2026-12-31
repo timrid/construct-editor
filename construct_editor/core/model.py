@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import dataclasses
 import enum
 import typing as t
 
@@ -8,7 +9,7 @@ import construct as cs
 
 from construct_editor.core.commands import Command, CommandProcessor
 from construct_editor.core.integer_format import IntegerFormat
-from construct_editor.core.preprocessor import IncludeGuiMetaData, add_gui_metadata, get_gui_metadata
+from construct_editor.core.preprocessor import add_gui_metadata, get_gui_metadata, iter_gui_metadata
 
 if t.TYPE_CHECKING:
     from construct_editor.core.entries import EntryConstruct
@@ -29,47 +30,49 @@ class ChangeValueCmd(Command):
         self.old_value = old_value
         self.new_value = new_value
 
-        # After each successful build the binary is parsed again, which creates a
-        # new root object. So the root object has to be restored too. It still
-        # contains everything that got lost while building (eg. the object of
-        # the previous branch of an `IfThenElse`).
-        self.root_obj = entry.model.root_obj
+        self._root_version: int | None = None
+        self._state_before: ModelState | None = None
 
     def do(self) -> bool:
-        self._apply(self.new_value)
+        model = self.entry.model
+        self._root_version = model.root_version
+        self._state_before = model.get_state()
+        model.change_obj(self.entry, self.new_value)
+        model.on_value_changed(self.entry)
         return True
 
     def undo(self) -> bool:
-        self._apply(self.old_value)
+        model = self.entry.model
+        if self._state_before is None:
+            return False
+
+        if model.root_version == self._root_version:
+            self.entry.obj = self.old_value
+            model.pending_changes = self._state_before.pending_changes
+        elif not model.restore_state(self._state_before):
+            return False
+        model.on_value_changed(self.entry)
         return True
 
-    def is_lost_in(self, root_obj: t.Any) -> bool:
-        """
-        Check if the new value is missing in the root object that was parsed
-        after building. This is only possible for values that are not written
-        to the binary data on their own (`cs.Peek`).
-        """
-        if not _is_peeked(self.entry):
-            return False
-        try:
-            return bool(self.entry.get_obj_from(root_obj) != self.new_value)
-        except Exception:
-            return True
 
-    def _apply(self, value: t.Any) -> None:
-        model = self.entry.model
-        model.root_obj = self.root_obj
-        self.entry.obj = value
-        model.on_value_changed(self.entry)
+@dataclasses.dataclass(frozen=True)
+class ModelState:
+    """
+    State of the data in the model.
+
+    After each successful build the binary is parsed again, which creates a new
+    root object. So the binary is saved, from which the root object can be
+    restored without any loss.
+    """
+
+    binary: bytes | None
+    pending_changes: t.Tuple[t.Tuple[EntryConstruct, t.Any], ...]
 
 
 def _is_peeked(entry: EntryConstruct | None) -> bool:
-    """Check if the entry itself or one of its parents is a `cs.Peek`"""
+    """Check if the object of the entry or one of its parents was parsed with `cs.Peek`"""
     while entry is not None:
-        construct: t.Any = entry.construct
-        while isinstance(construct, (IncludeGuiMetaData, cs.Renamed)):
-            construct = construct.subcon
-        if isinstance(construct, cs.Peek):
+        if any(isinstance(m["construct"], cs.Peek) for m in iter_gui_metadata(entry.obj)):
             return True
         entry = entry.parent
     return False
@@ -86,7 +89,17 @@ class ConstructEditorModel:
 
     def __init__(self):
         self.root_entry: EntryConstruct | None = None
-        self.root_obj: t.Any | None = None
+        self._root_obj: t.Any | None = None
+
+        # Changes with every new root object
+        self.root_version = 0
+
+        # Binary from which the root object was parsed and all changes since then
+        self.binary: bytes | None = None
+        self.pending_changes: t.Tuple[t.Tuple[EntryConstruct, t.Any], ...] = ()
+
+        # Function to parse a binary to a new root object
+        self.parse_binary: t.Callable[[bytes], t.Any] | None = None
 
         # Modelwide flag, if hidden entries should be shown (hidden means starting with an underscore)
         self.hide_protected = True
@@ -152,15 +165,60 @@ class ConstructEditorModel:
             entry.visible_row = False
         self._shown_entries.clear()
 
+    @property
+    def root_obj(self) -> t.Any | None:
+        """
+        Root object that is displayed.
+        """
+        return self._root_obj
+
+    @root_obj.setter
+    def root_obj(self, root_obj: t.Any | None) -> None:
+        self.set_root_obj(root_obj, None)
+
+    def set_root_obj(self, root_obj: t.Any | None, binary: bytes | None) -> None:
+        """
+        Set a new root object and the binary from which it was parsed.
+        """
+        self._root_obj = root_obj
+        self.root_version += 1
+        self.binary = binary
+        self.pending_changes = ()
+
+    def change_obj(self, entry: EntryConstruct, value: t.Any) -> None:
+        """
+        Change the object of an entry.
+        """
+        entry.obj = value
+        self.pending_changes = (*self.pending_changes, (entry, value))
+
+    def get_state(self) -> ModelState:
+        return ModelState(self.binary, self.pending_changes)
+
+    def restore_state(self, state: ModelState) -> bool:
+        """
+        Restore the data of a previous state. Returns False if this is not possible.
+        """
+        if state.binary is None or self.parse_binary is None:
+            return False
+        self.set_root_obj(self.parse_binary(state.binary), state.binary)
+        for entry, value in state.pending_changes:
+            self.change_obj(entry, value)
+        return True
+
     def has_lost_changes(self, new_root_obj: t.Any) -> bool:
         """
-        Check if a change of the current root object is missing in the new root object.
+        Check if a pending change is missing in the root object that was parsed
+        after building. This is only possible for values that are not written
+        to the binary data on their own (`cs.Peek`).
         """
-        return any(
-            cmd.root_obj is self.root_obj and cmd.is_lost_in(new_root_obj)
-            for cmd in self.command_processor.get_done_commands()
-            if isinstance(cmd, ChangeValueCmd)
-        )
+        for entry, _ in self.pending_changes:
+            try:
+                if _is_peeked(entry) and entry.get_obj_from(new_root_obj) != entry.obj:
+                    return True
+            except Exception:
+                continue  # the entry is not part of the data anymore
+        return False
 
     def is_active(self, entry: EntryConstruct) -> bool:
         """
@@ -252,6 +310,15 @@ class ConstructEditorModel:
         metadata = get_gui_metadata(current_value)
         if metadata is not None:
             new_value = add_gui_metadata(new_value, metadata)
+
+        # Nothing to do, if the value was only opened and closed again. Floats and
+        # mutable objects are excluded, because they cannot be compared reliably.
+        if (
+            type(new_value) is type(current_value)
+            and isinstance(new_value, (int, str, bytes, enum.Enum))
+            and new_value == current_value
+        ):
+            return
 
         cmd = ChangeValueCmd(entry, current_value, new_value)
         self.command_processor.submit(cmd)

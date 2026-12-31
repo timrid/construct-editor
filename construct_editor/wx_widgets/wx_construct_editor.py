@@ -538,7 +538,7 @@ class WxConstructEditor(wx.Panel, ConstructEditor):
             # on another value to close the EditCtrl... Maybe this is because the
             # callbacks may change the root_obj itself. So better do it after this
             # event has completed
-            wx.CallAfter(self.on_root_obj_changed.fire, self._model.root_obj)
+            wx.CallAfter(self._notify_root_obj_changed)
 
     def _on_dvc_motion(self, event: wx.MouseEvent):
         # this is a mouse event, so we have to calculate the position of

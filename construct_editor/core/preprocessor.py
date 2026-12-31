@@ -12,10 +12,12 @@ from typing_extensions import NotRequired
 
 from construct_editor.core.branch_switch import (
     DEFAULT,
+    BranchLog,
     BranchSwitchError,
     build_default_value,
     get_branch_log,
     try_build,
+    use_branch_log,
 )
 
 
@@ -69,6 +71,19 @@ def get_gui_metadata(obj: t.Any) -> GuiMetaData | None:
         return getattr(obj, "__construct_editor_metadata__")
     except Exception:
         return None
+
+
+def iter_gui_metadata(obj: t.Any) -> t.Iterator[GuiMetaData]:
+    """Iterate over the GUI metadata from the outermost to the innermost construct"""
+    metadata = get_gui_metadata(obj)
+    while metadata is not None:
+        yield metadata
+        metadata = metadata["child_gui_metadata"]
+
+
+def find_gui_metadata(obj: t.Any, construct: t.Any) -> GuiMetaData | None:
+    """Get the GUI metadata of a specific construct"""
+    return next((m for m in iter_gui_metadata(obj) if m["construct"] is construct), None)
 
 
 def add_gui_metadata(obj: t.Any, gui_metadata: GuiMetaData) -> t.Any:
@@ -139,39 +154,67 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
 
     def _build(self, obj, stream, context, path) -> t.Any:
         log = get_branch_log()
-        log_state = log.get_state() if log is not None else None
+        if log is None:
+            return self._build_obj(obj, stream, context, path)
+
+        log_state = log.get_state()
         try:
             if obj is DEFAULT:
-                buildret = self._build_default(stream, context, path)
+                return self._build_default(stream, context, path)
+            elif log.switching:
+                return self._build_switching(obj, stream, context, path)
             else:
-                buildret = self._build_obj(obj, stream, context, path)
-        except Exception:
+                self._log_branch(log, obj, context)
+                return self._build_obj(obj, stream, context, path)
+        except Exception as e:
+            if isinstance(e, cs.StopFieldError):
+                log.stop_seen = True
             # The error may be caught by a parent (eg. `cs.Select`)
-            if log is not None and log_state is not None:
-                log.restore_state(log_state)
+            log.restore_state(log_state)
             raise
 
-        # The return value is used in the context of the following constructs.
-        # So it has to be the really built value (eg. the new value of a
-        # `cs.Computed`) and not the maybe outdated one of `obj`.
-        if buildret is None and obj is not DEFAULT:
+    def _build_obj(self, obj, stream, context, path) -> t.Any:
+        buildret = self.subcon._build(obj, stream, context, path)
+        # Without an object the built value is needed in the context (eg. the
+        # count of a `cs.PrefixedArray`)
+        return buildret if obj is None else obj
+
+    def _log_branch(self, log: BranchLog, obj: t.Any, context: t.Any) -> bool:
+        """Log the active branch, if there is one. Returns True if the branch has switched."""
+        return False
+
+    def _build_switching(self, obj, stream, context, path) -> t.Any:
+        """
+        Build with the possibility to switch branches.
+
+        The return value is used in the context of the following constructs. So
+        it has to be the really built value (eg. the new value of a
+        `cs.Computed`), and not the maybe outdated one of `obj`.
+        """
+        constr: t.Any = self.subcon
+        if _is_plain_dataclass_struct(constr):
+            fields = constr._encode(obj, context, path)
+            buildret = constr.subcon._build(fields, stream, context, path)
+            return _update_dataclass(obj, fields, buildret)
+
+        buildret = constr._build(obj, stream, context, path)
+        if isinstance(constr, type(cs.Pass)):
+            return None
+        if buildret is None and not isinstance(constr, cs.Computed):
             return obj
         return buildret
-
-    def _build_obj(self, obj, stream, context, path) -> t.Any:
-        constr = self.subcon
-        if isinstance(constr, cst.DataclassStruct):
-            fields = constr._encode(obj, context, path)  # type: ignore
-            buildret = constr.subcon._build(fields, stream, context, path)  # type: ignore
-            return _update_dataclass(obj, fields, buildret)
-        return constr._build(obj, stream, context, path)
 
     def _build_default(self, stream, context, path) -> t.Any:
         """Build the default value of this construct, because there is no object available"""
         constr: t.Any = self.subcon
 
         if isinstance(constr, cst.DataclassStruct):
-            return constr.subcon._build(DEFAULT, stream, context, path)  # type: ignore
+            if _is_plain_dataclass_struct(constr):
+                return constr._decode(constr.subcon._build(DEFAULT, stream, context, path), context, path)  # type: ignore
+            # the subclass may write additional data
+            obj = constr._decode(constr.subcon._build(DEFAULT, io.BytesIO(), context, path), context, path)  # type: ignore
+            constr._build(obj, stream, context, path)
+            return obj
         elif isinstance(constr, cs.Struct):
             fields = cs.Container((sc.name, DEFAULT) for sc in constr.subcons if sc.name)
             return constr._build(fields, stream, context, path)
@@ -184,7 +227,11 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
             return None
         elif isinstance(constr, cs.Rebuild):
             try:
-                return try_build(lambda s: constr._build(None, s, context, path), stream, path)
+                temp_stream = io.BytesIO()
+                buildret = constr._build(None, temp_stream, context, path)
+                data = temp_stream.getvalue()
+                cs.stream_write(stream, data, len(data), path)
+                return buildret
             except Exception:
                 # the value may depend on objects that are not available yet
                 return constr.subcon._build(DEFAULT, stream, context, path)
@@ -227,50 +274,55 @@ class IncludeGuiMetaDataConditional(IncludeGuiMetaData):
             metadata["branch"] = branch
         return obj
 
-    def _get_parsed_branch(self, obj: t.Any) -> t.Any | None:
-        """Get the branch that was used for parsing the object (or None if it is unknown)"""
-        metadata = get_gui_metadata(obj)
-        while metadata is not None:
-            if metadata["construct"] is self.subcon:
-                return metadata.get("branch")
-            metadata = metadata["child_gui_metadata"]
-        return None
+    def _log_branch(self, log: BranchLog, obj: t.Any, context: t.Any) -> bool:
+        branch = self._get_branch(context)
+        metadata = find_gui_metadata(obj, self.subcon)
+        parsed_branch = metadata.get("branch") if metadata is not None else None
+        switched = (parsed_branch is not None) and (parsed_branch is not branch)
+        log.add(branch, switched)
+        return switched
 
     def _build_default(self, stream, context, path) -> t.Any:
-        branch = self._get_branch(context)
         log = get_branch_log()
         if log is not None:
-            log.add(branch)
-        return branch._build(DEFAULT, stream, context, path)
+            log.add(self._get_branch(context))
+        return self.subcon._build(DEFAULT, stream, context, path)
 
-    def _build_obj(self, obj, stream, context, path) -> t.Any:
-        branch = self._get_branch(context)
-        parsed_branch = self._get_parsed_branch(obj)
-        switched = (parsed_branch is not None) and (parsed_branch is not branch)
-
+    def _build_switching(self, obj, stream, context, path) -> t.Any:
         log = get_branch_log()
-        if log is not None:
-            log.add(branch, switched)
-
-        if not switched:
-            return branch._build(obj, stream, context, path)
+        if log is None or not self._log_branch(log, obj, context):
+            return self.subcon._build(obj, stream, context, path)
 
         # keep the data if possible
         error: Exception | None = None
         if not isinstance(obj, NoneWithGuiMetadata):
+            log_state = log.get_state()
             try:
-                return try_build(lambda s: branch._build(obj, s, context, path), stream, path)
+                return try_build(
+                    lambda s: self.subcon._build(obj, s, context, path),
+                    stream,
+                    path,
+                    lambda s, offset: self._check_data_is_kept(obj, s, offset, context, path),
+                )
             except (cs.StopFieldError, cs.ExplicitError):
                 raise
             except Exception as e:
+                log.restore_state(log_state)
                 error = e
+
+        data_before: bytes = stream.getvalue() if isinstance(stream, io.BytesIO) else b""
+
+        def check_overwritten_data(temp_stream: io.BytesIO, offset: int) -> None:
+            # eg. by a `Pointer` with a default offset
+            if not temp_stream.getvalue().startswith(data_before[:offset]):
+                raise BranchSwitchError("other data would be overwritten", path=path)
 
         try:
             return try_build(
-                lambda s: branch._build(DEFAULT, s, context, path),
+                lambda s: self.subcon._build(DEFAULT, s, context, path),
                 stream,
                 path,
-                forbid_writes_before=True,
+                check_overwritten_data,
             )
         except (cs.StopFieldError, cs.ExplicitError):
             raise
@@ -279,6 +331,22 @@ class IncludeGuiMetaDataConditional(IncludeGuiMetaData):
                 f"the object does not fit to the new branch and no default object can be created: {e}",
                 path=path,
             ) from (error or e)
+
+    def _check_data_is_kept(self, obj, stream: io.BytesIO, offset: int, context, path) -> None:
+        """Parse the built data again, to be sure that the new branch has not misinterpreted the object"""
+        from construct_editor.core.obj_compare import is_data_kept
+
+        end = stream.tell()
+        stream.seek(offset)
+        with use_branch_log(None):
+            new_obj = self.subcon._parsereport(stream, context, path)
+        if stream.tell() != end or not is_data_kept(obj, new_obj):
+            raise BranchSwitchError("the object cannot be converted", path=path)
+
+
+def _is_plain_dataclass_struct(constr: t.Any) -> bool:
+    """Check for a `DataclassStruct` that is not customized by a subclass"""
+    return isinstance(constr, cst.DataclassStruct) and type(constr)._build is cst.DataclassStruct._build
 
 
 def _update_dataclass(obj: t.Any, old_fields: t.Dict[str, t.Any], new_fields: t.Any) -> t.Any:

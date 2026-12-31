@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 import typing as t
 
 import construct as cs
@@ -17,6 +18,7 @@ from construct_editor.core.branch_switch import BranchSwitchError
 from construct_editor.core.construct_editor import ConstructEditor
 from construct_editor.core.entries import EntryConstruct
 from construct_editor.core.model import ConstructEditorColumn, ConstructEditorModel
+from construct_editor.core.preprocessor import include_metadata
 
 this: t.Any = cs.this
 
@@ -126,13 +128,13 @@ def test_switch_undo_redo(payload: t.Any) -> None:
     assert editor.binary == _h("01 2a")
     editor.undo()
     assert editor.binary == _h("00 2a")
-    assert editor.undo() is False
+    editor.undo()
+    assert editor.binary == _h("00 2a")
 
     editor.redo()
     editor.redo()
     editor.redo()
     assert editor.binary == _h("02 0005")
-    assert editor.redo() is False
 
 
 def test_external_data_clears_history() -> None:
@@ -428,7 +430,307 @@ def test_stop_if_in_new_branch() -> None:
     editor = _Editor(cs.Struct("s" / cs.Byte, "p" / payload, "tail" / cs.Byte), _h("00 2a 01"))
     root_obj: t.Any = editor.root_obj
     root_obj.s = 1
-    assert editor.construct.build(root_obj) == _h("01")
+    # rows of missing fields cannot be shown, so only the build is tested
+    binary = editor._build_and_parse({})[0]  # pyright: ignore[reportPrivateUsage]
+    assert binary == _h("01")
+
+
+# Edits without a switched branch have to work like before ####################
+def test_undo_restores_bytes_that_are_not_part_of_the_struct() -> None:
+    editor = _Editor(cs.Struct("a" / cs.Byte, "b" / cs.Byte), _h("01 02 aabbcc"))
+    editor.edit("a", 500)
+    assert editor.binary == _h("01 02 aabbcc")
+    editor.undo()
+    assert editor.build_error is None
+    assert editor.binary == _h("01 02 aabbcc")
+
+    editor.edit("a", 5)
+    assert editor.binary == _h("05 02")
+    editor.undo()
+    assert editor.binary == _h("01 02 aabbcc")
+    editor.redo()
+    assert editor.binary == _h("05 02")
+
+
+def test_undo_after_multiple_failed_builds() -> None:
+    editor = _Editor(cs.Struct("a" / cs.Byte, "b" / cs.Byte), _h("01 02"))
+    editor.edit("a", 500)
+    editor.edit("b", 7)
+    editor.edit("a", 3)
+    assert editor.binary == _h("03 07")
+    editor.undo()
+    assert editor.build_error is not None
+    assert editor.rows()["a"] == "500"
+    assert editor.rows()["b"] == "7"
+    editor.undo()
+    editor.undo()
+    assert editor.build_error is None
+    assert editor.rows()["b"] == "2"
+    assert editor.binary == _h("01 02")
+
+
+def test_unchanged_value_keeps_redo() -> None:
+    editor = _Editor(cs.Struct("a" / cs.Byte, "b" / cs.Byte), _h("01 02"))
+    editor.edit("a", 5)
+    editor.undo()
+    editor.edit("b", 2)
+    assert editor.model.command_processor.can_redo() is True
+
+
+def test_nested_undo_is_deferred() -> None:
+    editor = _Editor(cs.Struct("a" / cs.Byte), _h("01"))
+    editor.edit("a", 2)
+    editor.edit("a", 3)
+
+    nested = [editor.undo]
+    editor.on_root_obj_changed.append(lambda _: nested.pop()() if nested else None)
+    editor.undo()
+    assert editor.binary == _h("01")
+    editor.redo()
+    editor.redo()
+    assert editor.binary == _h("03")
+
+
+def test_position_dependent_values_are_unchanged() -> None:
+    inner = cs.Struct("x" / cs.Byte, "pos" / cs.Tell, cs.Padding(lambda ctx: -ctx.pos % 4), "v" / cs.Int16ub)
+    construct = cs.Struct("a" / cs.Byte, "block" / cs.Prefixed(cs.Byte, inner), "tail" / cs.Byte)
+    editor = _Editor(construct, construct.build({"a": 1, "block": {"x": 5, "pos": 1, "v": 0x1234}, "tail": 0x77}))
+    expected = include_metadata(construct).parse(editor.binary)
+    expected.tail = 0x78
+    editor.edit("tail", 0x78)
+    assert editor.binary == include_metadata(construct).build(expected)
+
+
+class _ChecksumStruct(cst.DataclassStruct[t.Any]):
+    def _build(self, obj: t.Any, stream: t.Any, context: t.Any, path: t.Any) -> t.Any:
+        super()._build(obj, stream, context, path)
+        stream.write(bytes([sum(getattr(obj, f.name) for f in dataclasses.fields(obj)) & 0xFF]))
+        return obj
+
+    def _parse(self, stream: t.Any, context: t.Any, path: t.Any) -> t.Any:
+        obj = super()._parse(stream, context, path)
+        stream.read(1)
+        return obj
+
+
+@dataclasses.dataclass
+class _TwoBytes(cst.DataclassMixin):
+    a: int = cst.csfield(cs.Byte)
+    b: int = cst.csfield(cs.Byte)
+
+
+def test_customized_dataclass_struct() -> None:
+    editor = _Editor(cs.Struct("x" / _ChecksumStruct(_TwoBytes), "rest" / cs.GreedyBytes), _h("01 02 03 09080706"))
+    editor.edit("x.a", 5)
+    assert editor.binary == _h("05 02 07 09080706")
+
+    payload = cs.Switch(this.s, {0: cs.Byte, 1: _ChecksumStruct(_TwoBytes)})
+    editor = _Editor(cs.Struct("s" / cs.Byte, "p" / payload, "tail" / cs.Byte), _h("00 2a 77"))
+    editor.edit("s", 1)
+    assert editor.binary == _h("01 0000 00 77")
+
+
+def test_conditions_that_differ_between_parsing_and_building() -> None:
+    editor = _Editor(cs.Struct("a" / cs.Byte, "chk" / cs.If(this._building, cs.Check(this.a < 10)), "b" / cs.Byte), _h("01 02"))
+    editor.edit("a", 5)
+    assert editor.binary == _h("05 02")
+
+    body = cs.Struct("kind" / cs.Byte, "val" / cs.Switch(this.kind, {0: cs.Byte, 1: cs.Int16ub}))
+    length = cs.Rebuild(cs.Byte, lambda ctx: len(ctx._subcons.body.build(ctx.body)))
+    editor = _Editor(cs.Struct("len" / length, "body" / body), _h("02 00 05"))
+    editor.edit("body.kind", 1)
+    assert editor.binary == _h("03 01 0005")
+
+
+def test_changed_contextkw_does_not_switch() -> None:
+    payload = cs.IfThenElse(this._params.wide, cs.Struct("a" / cs.Int16ub), cs.Struct("b" / cs.Byte))
+    editor = _Editor(cs.Struct("s" / cs.Byte, "p" / payload), _h("00 1234"), wide=True)
+    editor.contextkw = {"wide": False}
+    editor.edit("s", 1)
+    assert editor.build_error is not None
+    assert editor.binary == _h("00 1234")
+
+
+# Switched branches must not change other data ################################
+@pytest.mark.parametrize(
+    "construct, binary, path, value, expected",
+    [
+        pytest.param(
+            cs.Struct(
+                "type" / cs.Byte,
+                "len" / cs.Rebuild(cs.Byte, cs.len_(this.addr)),
+                "addr" / cs.Switch(this.type, {4: cs.Bytes(4), 6: cs.Bytes(16)}),
+                "tail" / cs.Byte,
+            ),
+            "04 04 01020304 55",
+            "type",
+            6,
+            "06 10" + "00" * 16 + "55",
+            id="length in front of the conditional",
+        ),
+        pytest.param(
+            cs.Struct("flag" / cs.Byte, "p" / cs.If(this.flag == 1, cs.PrefixedArray(cs.Byte, cs.Int16ub)), "t" / cs.Byte),
+            "00 77",
+            "flag",
+            1,
+            "01 00 77",
+            id="PrefixedArray",
+        ),
+        pytest.param(
+            cs.Struct(
+                "type" / cs.Byte,
+                "sub" / cs.If(this.type == 1, cs.Byte),
+                "ext" / cs.If(this.sub == 5, cs.Int16ub),
+                "body" / cs.Switch(this.type, {1: cs.Struct("a" / cs.Byte), 2: cs.Struct("b" / cs.Int16ub)}),
+                "tail" / cs.Int16ub,
+            ),
+            "01 05 1234 2a beef",
+            "type",
+            2,
+            "02 0000 beef",
+            id="chained conditions",
+        ),
+        pytest.param(
+            cs.Struct(
+                "t" / cs.Byte,
+                "p" / cs.Switch(this.t, {0: cs.Struct("a" / cs.Byte), 1: cs.PrefixedArray(cs.Byte, cs.PascalString(cs.Byte, "utf8"))}),
+                "tail" / cs.Byte,
+            ),
+            "00 2a 77",
+            "t",
+            1,
+            "01 00 77",
+            id="struct is not misinterpreted as list",
+        ),
+        pytest.param(
+            cs.Struct(
+                "s" / cs.Byte,
+                "hdr" / cs.IfThenElse(this.s == 0, cst.DataclassStruct(_Ping), cst.DataclassStruct(_TwoBytes)),
+                "ext" / cs.If(lambda ctx: isinstance(ctx.hdr, _TwoBytes), cs.Int32ub),
+                "data" / cs.GreedyBytes,
+            ),
+            "00 00 aabbccddeeff",
+            "s",
+            1,
+            "01 0000 00000000 aabbccddeeff",
+            id="condition uses the new dataclass",
+        ),
+        pytest.param(
+            cs.Struct(
+                "s" / cs.Byte,
+                "p" / cs.IfThenElse(this.s == 0, cs.Byte, cs.Select(cs.Struct("a" / cs.Int16ub), cs.GreedyBytes)),
+            ),
+            "00 2a",
+            "s",
+            1,
+            "01 0000",
+            id="Select in new branch",
+        ),
+        pytest.param(
+            cs.Struct("s" / cs.Byte, "p" / cs.If(this.s == 1, cs.Optional(cs.Struct("k" / cs.Byte))), "t" / cs.Byte),
+            "00 77",
+            "s",
+            1,
+            "01 00 77",
+            id="Optional in new branch",
+        ),
+    ],
+)
+def test_switch_result(construct: t.Any, binary: str, path: str, value: t.Any, expected: str) -> None:
+    editor = _Editor(construct, _h(binary))
+    editor.edit(path, value)
+    assert editor.build_error is None
+    assert editor.binary == _h(expected)
+    editor.undo()
+    assert editor.binary == _h(binary)
+    editor.redo()
+    assert editor.binary == _h(expected)
+
+
+def test_switch_does_not_overwrite_other_records() -> None:
+    record = cs.Struct(
+        "off" / cs.Byte,
+        "type" / cs.Byte,
+        "data" / cs.Pointer(this.off, cs.Switch(this.type, {0: cs.Struct("a" / cs.Byte), 1: cs.Struct("b" / cs.Int32ub)})),
+    )
+    construct = cs.Struct("raw" / cs.Bytes(8), "recs" / cs.PrefixedArray(cs.Byte, record))
+    editor = _Editor(construct, _h("1122334455667788 02 0300 0200"))
+    editor.edit("recs.[1].type", 1)
+    assert isinstance(editor.build_error, BranchSwitchError)
+    assert editor.binary == _h("1122334455667788 02 0300 0200")
+
+
+def test_switch_behind_a_gap() -> None:
+    payload = cs.Switch(this.type, {0: cs.Struct("a" / cs.Byte), 1: cs.Struct("b" / cs.Int16ub)})
+    editor = _Editor(cs.Struct("type" / cs.Byte, "p" / cs.Pointer(4, payload)), _h("00 000000 2a"))
+    editor.edit("type", 1)
+    assert editor.build_error is None
+    assert editor.binary == _h("01 000000 0000")
+
+
+def test_switch_in_optional_does_not_delete_the_part() -> None:
+    part = cs.Struct("s" / cs.Byte, "p" / cs.IfThenElse(this.s == 0, cs.Struct("a" / cs.Byte), cs.Struct("b" / cs.Int16ub)))
+    editor = _Editor(cs.Struct("h" / cs.Byte, "o" / cs.Optional(part)), _h("07 00 2a"))
+    editor.edit("o.s", 1)
+    assert editor.build_error is None
+    assert editor.binary == _h("07 01 0000")
+
+
+def test_peek_below_conditional() -> None:
+    construct = cs.Struct(
+        "tag" / cs.If(True, cs.Peek(cs.Byte)),
+        "msg" / cs.Switch(this.tag, {1: cs.Struct("tag" / cs.Byte, "a" / cs.Byte)}),
+    )
+    editor = _Editor(construct, _h("01 2a"))
+    editor.edit("tag", 9)
+    assert isinstance(editor.build_error, BranchSwitchError)
+    assert editor.binary == _h("01 2a")
+
+
+def test_refused_peek_does_not_block_later_edits() -> None:
+    message = cs.Struct("tag" / cs.Byte, "s" / cs.Byte, "p" / cs.IfThenElse(this.s == 0, cs.Byte, cs.Struct("b" / cs.Byte)))
+    editor = _Editor(cs.Struct("tag" / cs.Peek(cs.Byte), "msg" / cs.If(this.tag == 1, message)), _h("01 00 2a"))
+    editor.edit("tag", 5)
+    assert editor.build_error is not None
+    editor.edit("tag", 1)
+    editor.edit("msg.s", 1)
+    assert editor.build_error is None
+    assert editor.binary == _h("01 01 00")
+
+
+def test_enum_kept_in_other_branch() -> None:
+    class Color(cst.EnumBase):
+        Red = 1
+        Blue = 2
+
+    payload = cs.IfThenElse(this.s == 0, cst.TEnum(cs.Byte, Color), cs.VarInt)
+    editor = _Editor(cs.Struct("s" / cs.Byte, "p" / payload), _h("00 02"))
+    editor.edit("s", 1)
+    first = editor.binary
+    editor.undo()
+    assert editor.binary == _h("00 02")
+    editor.redo()
+    assert editor.binary == first
+
+
+def test_selector_in_header_with_undo_and_redo() -> None:
+    switch = cs.Switch(this.header.k, {0: cs.Struct("na" / cs.Byte), 1: cs.Struct("nb" / cs.Int16ub)})
+    editor = _Editor(cs.Struct("header" / cs.Struct("k" / cs.Byte), "p" / switch), _h("00 2a"))
+    editor.edit("header.k", 1)
+    editor.undo()
+    editor.redo()
+    assert editor.build_error is None
+    assert editor.binary == _h("01 0000")
+
+
+def test_switching_many_records_is_fast() -> None:
+    items = cs.Array(20000, cs.Struct("a" / cs.Bytes(16)))
+    editor = _Editor(cs.Struct("s" / cs.Byte, "p" / cs.If(this.s == 1, items)), _h("00"))
+    editor.model.set_value(1, editor.entry("s"), ConstructEditorColumn.Value)
+    start = time.perf_counter()
+    binary = editor._build_and_parse({})[0]  # pyright: ignore[reportPrivateUsage]
+    assert binary == b"\x01" + bytes(20000 * 16)
+    assert time.perf_counter() - start < 20
 
 
 def _iter_gallery() -> t.Iterator[t.Any]:
@@ -455,8 +757,6 @@ def test_gallery_build_is_unchanged(item: t.Any, binary: bytes) -> None:
 
     contextkw = item.contextkw or {}
     original = run(lambda: item.construct.build(item.construct.parse(binary, **contextkw), **contextkw))
-
-    from construct_editor.core.preprocessor import include_metadata
 
     construct = include_metadata("root" / item.construct)
     assert run(lambda: construct.build(construct.parse(binary, **contextkw), **contextkw)) == original
