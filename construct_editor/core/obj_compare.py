@@ -82,10 +82,11 @@ def is_unchanged(old: t.Any, new: t.Any, switched_ids: t.Set[int], keep_data: bo
 
 def is_data_kept(old: t.Any, new: t.Any) -> bool:
     """Check if the whole data of the new object is taken from the old one."""
-    if _is_none(new) or _is_derived(list(iter_gui_metadata(new))):
+    new_metadata = list(iter_gui_metadata(new))
+    if _is_derived(new_metadata):
         return True
-    if _is_none(old):
-        return False
+    if _is_none(old) or _is_none(new):
+        return _is_none(old) and _is_none(new)
 
     old_fields = _get_fields(old)
     new_fields = _get_fields(new)
@@ -93,7 +94,12 @@ def is_data_kept(old: t.Any, new: t.Any) -> bool:
         return all(name in old_fields and is_data_kept(old_fields[name], value) for name, value in new_fields.items())
     if isinstance(old, list) and isinstance(new, list):
         return len(old) == len(new) and all(is_data_kept(o, n) for o, n in zip(old, new))
-    return _is_equal(old, new)
+    if _is_equal(old, new):
+        return True
+
+    # The new branch may have a lower precision
+    is_float = isinstance(old, float) and isinstance(new, float)
+    return is_float and len(new_metadata) > 0 and _has_equal_binary(old, new, new_metadata[-1])
 
 
 def _is_derived(metadata: t.List[GuiMetaData]) -> bool:

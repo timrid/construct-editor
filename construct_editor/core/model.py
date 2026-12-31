@@ -192,6 +192,12 @@ class ConstructEditorModel:
         entry.obj = value
         self.pending_changes = (*self.pending_changes, (entry, value))
 
+    def set_to_default(self, entry: EntryConstruct) -> None:
+        """
+        Remove the object of an entry, so that the default value is used by the next build.
+        """
+        self.command_processor.submit(ChangeValueCmd(entry, entry.obj, None))
+
     def get_state(self) -> ModelState:
         return ModelState(self.binary, self.pending_changes)
 

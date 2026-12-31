@@ -16,7 +16,6 @@ from __future__ import annotations
 import contextlib
 import io
 import typing as t
-from collections import Counter
 from contextvars import ContextVar
 
 import construct as cs
@@ -59,6 +58,7 @@ class BranchLog:
         # failed try (eg. of an option of a `Select`).
         self.switch_seen = False
         self.stop_seen = False
+        self.failed_rebuild_seen = False
 
     def add(self, branch: t.Any, switched: bool = False) -> None:
         self._active.append(branch)
@@ -78,7 +78,8 @@ class BranchLog:
         return {id(branch) for branch in self._switched}
 
     def has_same_branches(self, other: BranchLog) -> bool:
-        return Counter(map(id, self._active)) == Counter(map(id, other._active))
+        """Check if the same branches got active in the same order"""
+        return len(self._active) == len(other._active) and all(a is b for a, b in zip(self._active, other._active))
 
 
 _current_log: ContextVar[BranchLog | None] = ContextVar("construct_editor_branch_log", default=None)
@@ -98,6 +99,66 @@ def use_branch_log(log: BranchLog | None) -> t.Generator[None, None, None]:
         _current_log.reset(token)
 
 
+class TempStream(io.BytesIO):
+    """
+    Stream to build data that belongs to the current position of the parent
+    stream. The data is written to the parent stream not until `commit`.
+
+    The data in front of the start position is only copied if it is accessed
+    (eg. by a `Pointer`), because this is slow for large streams.
+    """
+
+    def __init__(self, parent: io.BytesIO) -> None:
+        self._parent = parent
+        self._base = 0  # position of the first byte of this stream in the parent stream
+        self.start = parent.tell()
+        super().__init__(parent.read())  # data behind the current position
+        parent.seek(self.start)
+        self._base = self.start
+
+    def _load_previous_data(self) -> None:
+        if self._base == 0:
+            return
+        pos = self.tell()
+        data = self._read_previous_data() + super().getvalue()
+        self._base = 0
+        super().seek(0)
+        super().write(data)
+        super().seek(pos)
+
+    def _read_previous_data(self) -> bytes:
+        self._parent.seek(0)
+        data = self._parent.read(self.start)
+        self._parent.seek(self.start)
+        return data.ljust(self.start, b"\0")
+
+    def tell(self) -> int:
+        return super().tell() + self._base
+
+    def seek(self, offset: int, whence: int = 0, /) -> int:
+        if whence == 0 and offset < self._base:
+            self._load_previous_data()
+        elif whence != 0 and offset < 0:
+            self._load_previous_data()
+        super().seek(offset - self._base if whence == 0 else offset, whence)
+        return self.tell()
+
+    def getvalue(self) -> bytes:
+        self._load_previous_data()
+        return super().getvalue()
+
+    def has_changed_previous_data(self) -> bool:
+        return self._base == 0 and super().getvalue()[: self.start] != self._read_previous_data()
+
+    def commit(self) -> None:
+        end = self.tell()
+        data = super().getvalue()
+        if len(data) > 0:
+            self._parent.seek(self._base)
+            self._parent.write(data)
+        self._parent.seek(end)
+
+
 def try_build(
     build: t.Callable[[t.Any], t.Any],
     stream: t.Any,
@@ -110,25 +171,23 @@ def try_build(
     :param check: Called with the temporary stream and the start offset of the
         built data. It has to raise an exception if the data is not acceptable.
     """
-    is_seekable = isinstance(stream, io.BytesIO)  # not the case for eg. `RestreamedBytesIO`
-    data_before: bytes = stream.getvalue() if is_seekable else b""
-    offset: int = stream.tell() if is_seekable else 0
+    if isinstance(stream, io.BytesIO):
+        temp_stream = TempStream(stream)
+        buildret = build(temp_stream)
+        end = temp_stream.tell()
+        if check is not None:
+            check(temp_stream, temp_stream.start)
+            temp_stream.seek(end)
+        temp_stream.commit()
+        return buildret
 
-    temp_stream = io.BytesIO(data_before)
-    temp_stream.seek(offset)
-    buildret = build(temp_stream)
-    end = temp_stream.tell()
-    data = temp_stream.getvalue()
-
+    # eg. `RestreamedBytesIO`, which is not seekable
+    data_stream = io.BytesIO()
+    buildret = build(data_stream)
+    data = data_stream.getvalue()
     if check is not None:
-        check(temp_stream, offset)
-
-    if is_seekable:
-        stream.seek(0)
-        stream.write(data)
-        stream.seek(end)
-    else:
-        cs.stream_write(stream, data, len(data), path)
+        check(data_stream, 0)
+    cs.stream_write(stream, data, len(data), path)
     return buildret
 
 

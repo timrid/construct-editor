@@ -45,7 +45,7 @@ class _Editor(ConstructEditor):
         try:
             self.binary = self.build(**self.contextkw)
         except Exception:
-            pass
+            self.binary = self.model.binary or self.binary
 
     def reload(self) -> None:
         self.model.reset_visible_rows()
@@ -431,7 +431,7 @@ def test_stop_if_in_new_branch() -> None:
     root_obj: t.Any = editor.root_obj
     root_obj.s = 1
     # rows of missing fields cannot be shown, so only the build is tested
-    binary = editor._build_and_parse({})[0]  # pyright: ignore[reportPrivateUsage]
+    binary = editor._build_and_check({}).binary  # pyright: ignore[reportPrivateUsage]
     assert binary == _h("01")
 
 
@@ -460,6 +460,7 @@ def test_undo_after_multiple_failed_builds() -> None:
     assert editor.binary == _h("03 07")
     editor.undo()
     assert editor.build_error is not None
+    assert editor.binary == _h("01 02")
     assert editor.rows()["a"] == "500"
     assert editor.rows()["b"] == "7"
     editor.undo()
@@ -647,6 +648,148 @@ def test_switch_result(construct: t.Any, binary: str, path: str, value: t.Any, e
     assert editor.binary == _h(expected)
 
 
+_ADDR = cs.Switch(this.type, {4: cs.Bytes(4), 6: cs.Bytes(16)})
+_PAYLOAD_N = cs.Switch(this.o.n, {0: cs.Struct("a" / cs.Byte), 1: cs.Struct("b" / cs.Int16ub)})
+
+
+@pytest.mark.parametrize(
+    "construct, binary, path, value, expected",
+    [
+        pytest.param(
+            cs.Struct(
+                "hdr" / cs.Byte,
+                "sel" / cs.Computed(this.hdr),
+                "items" / cs.Array(2, cs.IfThenElse(lambda ctx: ctx._index == ctx.sel, cs.Byte, cs.Int16ub)),
+            ),
+            "00 aa 00bb",
+            "hdr",
+            1,
+            "01 00aa bb",
+            id="elements swap their branches",
+        ),
+        pytest.param(
+            cs.Struct("o" / cs.Optional(cs.Struct("s" / cs.Byte, "n" / cs.Computed(this.s * 1))), "p" / _PAYLOAD_N, "t" / cs.Byte),
+            "00 2a 77",
+            "o.s",
+            1,
+            "01 0000 77",
+            id="Computed in Optional",
+        ),
+        pytest.param(
+            cs.Struct(
+                "type" / cs.Byte,
+                "len" / cs.Rebuild(cs.Byte, cs.len_(this.addr)),
+                "addr" / _ADDR,
+                "o" / cs.Struct("m" / cs.Byte, cs.StopIf(this.m == 0)),
+            ),
+            "04 04 01020304 00",
+            "type",
+            6,
+            "06 10" + "00" * 16 + "00",
+            id="length with StopIf",
+        ),
+        pytest.param(
+            cs.Struct("s" / cs.Byte, "p" / cs.IfThenElse(this.s == 0, cs.Float64b, cs.Float32b)),
+            "00" + cs.Float64b.build(0.1).hex(),
+            "s",
+            1,
+            "01" + cs.Float32b.build(0.1).hex(),
+            id="lower float precision",
+        ),
+        pytest.param(
+            cs.Struct(
+                "has" / cs.Byte,
+                "n" / cs.Rebuild(cs.Byte, lambda ctx: len(ctx.d) if ctx.has else 0),
+                "d" / cs.If(this.has, cs.Array(this.n, cs.Byte)),
+                "t" / cs.Byte,
+            ),
+            "00 00 77",
+            "has",
+            1,
+            "01 00 77",
+            id="Rebuild uses the new branch",
+        ),
+        pytest.param(
+            cs.Struct(
+                "s" / cs.Byte,
+                "p" / cs.IfThenElse(this.s == 0, cs.Struct("a" / cs.Byte), cs.Optional(cs.Struct("k" / cs.Byte))),
+                "t" / cs.Byte,
+            ),
+            "00 2a 77",
+            "s",
+            1,
+            "01 00 77",
+            id="Optional in new branch, data in old branch",
+        ),
+        pytest.param(
+            cs.Struct(
+                "s" / cs.Byte,
+                "p" / cs.If(this.s == 1, cs.Struct("k" / cs.Optional(cs.Byte), "x" / cs.If(this.k == 0, cs.Byte))),
+                "tail" / cs.Byte,
+            ),
+            "00 77",
+            "s",
+            1,
+            "01 00 00 77",
+            id="new branch refers to its own Optional",
+        ),
+    ],
+)
+def test_switch_result_with_dependencies(construct: t.Any, binary: str, path: str, value: t.Any, expected: str) -> None:
+    test_switch_result(construct, binary, path, value, expected)
+
+
+def test_modified_context_does_not_switch() -> None:
+    class Config:
+        wide = True
+
+    config = Config()
+    payload = cs.IfThenElse(lambda ctx: ctx._params.cfg.wide, cs.Struct("a" / cs.Int16ub), cs.Struct("b" / cs.Byte))
+    editor = _Editor(cs.Struct("s" / cs.Byte, "p" / payload), _h("00 1234"), cfg=config)
+    config.wide = False
+    editor.edit("s", 1)
+    assert editor.build_error is not None
+    assert editor.binary == _h("00 1234")
+
+
+def test_changed_context_clears_history() -> None:
+    construct = cs.Struct("a" / cs.Byte, "crc" / cs.If(this._params.crc, cs.Byte), "b" / cs.Byte)
+    editor = _Editor(construct, _h("01 cc 02"), crc=True)
+    editor.contextkw = {"crc": False}
+    editor.edit("a", 5)
+    assert editor.binary == _h("05 02")
+    assert editor.model.command_processor.can_undo() is False
+
+
+def test_condition_is_evaluated_once() -> None:
+    payload = cs.IfThenElse(lambda ctx: ctx._io.read(1) == b"\x01", cs.Byte, cs.Int16ub)
+    construct = cs.Struct("s" / cs.Byte, "p" / payload, "t" / cs.Byte)
+    editor = _Editor(construct, _h("00 01 05 06 07"))
+    assert editor.rows() == {"": "", "s": "0", "p": "5", "t": "6"}
+
+
+def test_set_to_default() -> None:
+    editor = _Editor(cs.Struct("a" / cs.Byte, "b" / cs.Default(cs.Byte, 9)), _h("01 02"))
+    editor.edit("a", 5)
+    editor.set_entry_to_default(editor.entry("b"))
+    assert editor.binary == _h("05 09")
+    editor.edit("a", 6)
+    editor.undo()
+    assert editor.binary == _h("05 09")
+    editor.undo()
+    assert editor.binary == _h("05 02")
+
+
+def test_switching_many_conditionals_is_fast() -> None:
+    items = cs.Array(16000, cs.IfThenElse(this.s == 0, cs.Struct("a" / cs.Bytes(16)), cs.Struct("b" / cs.Bytes(16))))
+    editor = _Editor(cs.Struct("s" / cs.Byte, "r" / items), bytes(1 + 16000 * 16))
+    editor.model.set_value(1, editor.entry("s"), ConstructEditorColumn.Value)
+    start = time.perf_counter()
+    binary = editor._build_and_check({}).binary  # pyright: ignore[reportPrivateUsage]
+    assert binary == b"\x01" + bytes(16000 * 16)
+    assert time.perf_counter() - start < 20
+
+
 def test_switch_does_not_overwrite_other_records() -> None:
     record = cs.Struct(
         "off" / cs.Byte,
@@ -728,7 +871,7 @@ def test_switching_many_records_is_fast() -> None:
     editor = _Editor(cs.Struct("s" / cs.Byte, "p" / cs.If(this.s == 1, items)), _h("00"))
     editor.model.set_value(1, editor.entry("s"), ConstructEditorColumn.Value)
     start = time.perf_counter()
-    binary = editor._build_and_parse({})[0]  # pyright: ignore[reportPrivateUsage]
+    binary = editor._build_and_check({}).binary  # pyright: ignore[reportPrivateUsage]
     assert binary == b"\x01" + bytes(20000 * 16)
     assert time.perf_counter() - start < 20
 

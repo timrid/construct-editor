@@ -1207,9 +1207,7 @@ class EntryDefault(EntrySubconstruct):
 
     def modify_context_menu(self, menu: ContextMenu):
         def on_default_clicked():
-            # TODO: This is not working correctly...
-            self.obj = None
-            menu.parent.reload()
+            menu.parent.set_entry_to_default(self)
 
         menu.add_menu_item(SeparatorMenuItem())
         menu.add_menu_item(

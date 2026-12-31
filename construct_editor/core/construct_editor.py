@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import dataclasses
 import typing as t
 
 import construct as cs
@@ -13,13 +14,23 @@ from construct_editor.core.obj_compare import is_unchanged
 from construct_editor.core.preprocessor import include_metadata
 
 
+@dataclasses.dataclass
+class _ParsedBinary:
+    binary: bytes
+    root_obj: t.Any
+    error: Exception | None
+    contextkw: t.Dict[str, t.Any]
+    branch_log: BranchLog
+
+
 class ConstructEditor:
     def __init__(self, construct: cs.Construct[t.Any, t.Any], model: ConstructEditorModel):
         self._model = model
         self._model.parse_binary = self._parse_restored_binary
 
-        # Context that was used for the last parsing
+        # Context and active branches of the last parsing
         self._contextkw: t.Dict[str, t.Any] = {}
+        self._parse_log = BranchLog()
 
         # Actions are not executed nested, because the view may process events
         # (eg. a pressed key) while it is updated.
@@ -161,11 +172,11 @@ class ConstructEditor:
         """
         Parse binary data to struct.
         """
-        root_obj, error = self._try_parse(binary, contextkw)
+        parsed = self._try_parse(binary, contextkw)
 
         # clear all commands, when new data is set from external
         self._model.command_processor.clear_commands()
-        self._show_parsed_obj(root_obj, error, binary, contextkw)
+        self._show_parsed_binary(parsed)
 
     def build(self, **contextkw: t.Any) -> bytes:
         """
@@ -183,18 +194,21 @@ class ConstructEditor:
             return model.binary
 
         try:
-            binary, root_obj, parse_error = self._build_and_parse(contextkw)
+            parsed = self._build_and_check(contextkw)
             self.show_build_error_message(None, None)
         except Exception as e:
             self.show_build_error_message(f"Error while building binary data: {type(e).__name__}\n{str(e)}", e)
             raise e
 
-        # The commands are kept, so that the change can still be undone.
-        self._show_parsed_obj(root_obj, parse_error, binary, contextkw)
+        # The commands are kept, so that the change can still be undone. But the
+        # previous binaries cannot be parsed with another context.
+        if not self._is_same_context(contextkw):
+            model.command_processor.clear_commands()
+        self._show_parsed_binary(parsed)
 
-        return binary
+        return parsed.binary
 
-    def _build_and_parse(self, contextkw: t.Dict[str, t.Any]) -> t.Tuple[bytes, t.Any, Exception | None]:
+    def _build_and_check(self, contextkw: t.Dict[str, t.Any]) -> _ParsedBinary:
         """
         Build the root object and parse the binary again, so that constructs that
         parses from nothing are shown correctly (eg. cs.Peek, cs.Pointer).
@@ -203,34 +217,39 @@ class ConstructEditor:
         `Switch` anymore, the object is adapted to this branch.
         """
         build_log = BranchLog()
-        result: t.Tuple[bytes, t.Any, Exception | None] | None = None
+        parsed: _ParsedBinary | None = None
+        build_error: Exception | None = None
         try:
             with use_branch_log(build_log):
                 binary = self._construct.build(self._model.root_obj, **contextkw)
-        except Exception:
-            if not build_log.switch_seen or not self._is_same_context(contextkw):
+        except Exception as e:
+            # A `cs.Rebuild` in front of the conditional may fail, because it
+            # already expects the object of the new branch.
+            may_have_switched = build_log.switch_seen or build_log.failed_rebuild_seen
+            if not may_have_switched or not self._has_same_branches_as_before(contextkw):
                 raise
+            build_error = e
         else:
-            parse_log = BranchLog()
-            with use_branch_log(parse_log):
-                root_obj, parse_error = self._try_parse(binary, contextkw)
-            result = (binary, root_obj, parse_error)
-
-            if not self._is_same_context(contextkw):
-                return result
-            if not build_log.switch_seen and build_log.has_same_branches(parse_log):
-                return result
-            if parse_error is None and self._is_unchanged(root_obj, build_log, keep_data=True):
-                return result
+            parsed = self._try_parse(binary, contextkw)
+            if not build_log.switch_seen and build_log.has_same_branches(parsed.branch_log):
+                return parsed
+            if not self._has_same_branches_as_before(contextkw):
+                return parsed
+            if parsed.error is None and self._is_unchanged(parsed.root_obj, build_log, keep_data=True):
+                return parsed
 
         try:
             return self._build_switched(contextkw)
         except Exception:
-            if result is not None and not build_log.switch_seen:
-                return result
+            # Conditions may differ between parsing and building. So the result is
+            # only refused, if it is known to be wrong.
+            if parsed is not None and parsed.error is None and not build_log.switch_seen:
+                return parsed
+            if build_error is not None and not build_log.switch_seen:
+                raise build_error
             raise
 
-    def _build_switched(self, contextkw: t.Dict[str, t.Any]) -> t.Tuple[bytes, t.Any, None]:
+    def _build_switched(self, contextkw: t.Dict[str, t.Any]) -> _ParsedBinary:
         """
         Build the root object and adapt it to the active branches.
 
@@ -243,25 +262,28 @@ class ConstructEditor:
 
         is_stable = True
         try:
-            root_obj = self._construct.parse(binary, **contextkw)
+            parsed = self._parse_or_raise(binary, contextkw)
 
             # Build again, because values that were built before the switched
             # branch may depend on it (eg. a length calculated by `cs.Rebuild`).
-            # This is not possible for structs with missing fields due to a `cs.StopIf`.
-            if not build_log.stop_seen:
-                first_binary = binary
-                binary = self._construct.build(root_obj, **contextkw)
-                root_obj = self._construct.parse(binary, **contextkw)
-                if binary != first_binary:
-                    is_stable = self._construct.build(root_obj, **contextkw) == binary
+            first_binary = binary
+            try:
+                binary = self._construct.build(parsed.root_obj, **contextkw)
+            except Exception:
+                # Structs with missing fields due to a `cs.StopIf` cannot be built again
+                if not build_log.stop_seen:
+                    raise
+            if binary != first_binary:
+                parsed = self._parse_or_raise(binary, contextkw)
+                is_stable = self._construct.build(parsed.root_obj, **contextkw) == binary
         except Exception as e:
             raise BranchSwitchError(f"the binary data is not valid after switching the branch: {e}") from e
 
-        if not is_stable or not self._is_unchanged(root_obj, build_log, keep_data=False):
+        if not is_stable or not self._is_unchanged(parsed.root_obj, build_log, keep_data=False):
             raise BranchSwitchError(
                 "the changed value selects another branch, but this would also change other data or is not stored in the binary data"
             )
-        return binary, root_obj, None
+        return parsed
 
     def _is_unchanged(self, new_root_obj: t.Any, build_log: BranchLog, keep_data: bool) -> bool:
         return not self._model.has_lost_changes(new_root_obj) and is_unchanged(
@@ -272,10 +294,19 @@ class ConstructEditor:
             allow_stop=build_log.stop_seen,
         )
 
+    def _has_same_branches_as_before(self, contextkw: t.Dict[str, t.Any]) -> bool:
+        """
+        Check if the original binary still has the same branches. If not, the
+        context has changed and not the user has switched the branch.
+        """
+        binary = self._model.binary
+        if binary is None:
+            return True
+        return self._try_parse(binary, contextkw).branch_log.has_same_branches(self._parse_log)
+
     def _is_same_context(self, contextkw: t.Dict[str, t.Any]) -> bool:
         """
-        Check if the context is the same as while parsing. If not, a branch may
-        have switched without any change of the user.
+        Check if the context is the same as for the last parsing.
         """
         old = self._contextkw
         try:
@@ -283,18 +314,28 @@ class ConstructEditor:
         except Exception:
             return False
 
-    def _try_parse(self, binary: bytes, contextkw: t.Dict[str, t.Any]) -> t.Tuple[t.Any, Exception | None]:
-        try:
-            return self._construct.parse(binary, **contextkw), None
-        except Exception as e:
-            return None, e
+    def _try_parse(self, binary: bytes, contextkw: t.Dict[str, t.Any]) -> _ParsedBinary:
+        log = BranchLog()
+        root_obj: t.Any = None
+        error: Exception | None = None
+        with use_branch_log(log):
+            try:
+                root_obj = self._construct.parse(binary, **contextkw)
+            except Exception as e:
+                error = e
+        return _ParsedBinary(binary, root_obj, error, contextkw, log)
 
-    def _show_parsed_obj(
-        self, root_obj: t.Any, error: Exception | None, binary: bytes, contextkw: t.Dict[str, t.Any]
-    ) -> None:
-        self._contextkw = contextkw
-        self._model.set_root_obj(root_obj, bytes(binary))
-        self._show_parse_error(error)
+    def _parse_or_raise(self, binary: bytes, contextkw: t.Dict[str, t.Any]) -> _ParsedBinary:
+        parsed = self._try_parse(binary, contextkw)
+        if parsed.error is not None:
+            raise parsed.error
+        return parsed
+
+    def _show_parsed_binary(self, parsed: _ParsedBinary) -> None:
+        self._contextkw = parsed.contextkw
+        self._parse_log = parsed.branch_log
+        self._model.set_root_obj(parsed.root_obj, bytes(parsed.binary))
+        self._show_parse_error(parsed.error)
         self.reload()
 
     def _show_parse_error(self, error: Exception | None) -> None:
@@ -304,9 +345,10 @@ class ConstructEditor:
             self.show_parse_error_message(f"Error while parsing binary data: {type(error).__name__}\n{str(error)}", error)
 
     def _parse_restored_binary(self, binary: bytes) -> t.Any:
-        root_obj, error = self._try_parse(binary, self._contextkw)
-        self._show_parse_error(error)
-        return root_obj
+        parsed = self._try_parse(binary, self._contextkw)
+        self._parse_log = parsed.branch_log
+        self._show_parse_error(parsed.error)
+        return parsed.root_obj
 
     def undo(self) -> None:
         """
@@ -335,6 +377,13 @@ class ConstructEditor:
             return
         self.reload()
         self.on_root_obj_changed.fire(self._model.root_obj)
+
+    def set_entry_to_default(self, entry: entries.EntryConstruct) -> None:
+        """
+        Set the value of an entry to its default value.
+        """
+        self._model.set_to_default(entry)
+        self._notify_root_obj_changed()
 
     def _notify_root_obj_changed(self) -> None:
         """
