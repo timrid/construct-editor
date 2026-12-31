@@ -12,6 +12,7 @@ from typing_extensions import NotRequired
 
 from construct_editor.core.branch_switch import (
     DEFAULT,
+    MAX_DEFAULT_ITEMS,
     BranchSwitchError,
     TempStream,
     build_default_value,
@@ -228,6 +229,8 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
             return constr._build(fields, stream, context, path)
         elif isinstance(constr, cs.Array):
             count = cs.evaluate(constr.count, context)
+            if count > MAX_DEFAULT_ITEMS:
+                raise BranchSwitchError(f"too many default items ({count})", path=path)
             return constr._build([DEFAULT] * count, stream, context, path)
         elif isinstance(constr, cs.GreedyRange):
             return constr._build([], stream, context, path)
@@ -247,17 +250,13 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
     def _build_rebuild(self, obj, stream, context, path) -> t.Any:
         constr: t.Any = self.subcon
         try:
-            temp_stream = io.BytesIO()
-            buildret = constr._build(None, temp_stream, context, path)
+            return try_build(lambda s: constr._build(None, s, context, path), stream, path)
         except Exception:
             # The value may depend on objects that do not fit to the active
             # branch yet. The correct value is calculated by the next build.
             if obj is None or isinstance(obj, NoneWithGuiMetadata):
                 obj = DEFAULT
             return constr.subcon._build(obj, stream, context, path)
-        data = temp_stream.getvalue()
-        cs.stream_write(stream, data, len(data), path)
-        return buildret
 
     def _build_and_parse(self, obj, stream, context, path) -> t.Any:
         """Build constructs that only return their input and get the really built value by parsing"""

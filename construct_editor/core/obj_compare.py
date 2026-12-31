@@ -14,7 +14,7 @@ import typing as t
 import construct as cs
 import construct_typed as cst
 
-from construct_editor.core.preprocessor import GuiMetaData, NoneWithGuiMetadata, iter_gui_metadata
+from construct_editor.core.preprocessor import GuiMetaData, NoneWithGuiMetadata, get_gui_metadata, iter_gui_metadata
 
 # Values of these constructs are not data on their own, but derived from something else
 _DERIVED = (
@@ -30,18 +30,31 @@ _DERIVED = (
     type(cs.Terminated),
 )
 
+_ENUMS = (cs.Enum, cs.FlagsEnum, cst.TEnum, cst.TFlagsEnum)
+
 # Entries that are added to the parsed objects, but are not part of the data
 _INTERNAL_NAMES = ("_io", "_flagsenum", "__construct_editor_metadata__")
 
 
-def is_unchanged(old: t.Any, new: t.Any, switched_ids: t.Set[int], keep_data: bool, allow_stop: bool) -> bool:
+@dataclasses.dataclass
+class CompareOptions:
     """
-    Check if the new object has the same data as the old one, except of the
-    data in switched branches.
-
     :param switched_ids: Ids of all branches to which it is allowed to switch.
     :param keep_data: The data in switched branches has to be the same too.
     :param allow_stop: Allow missing data at the end of a struct (because of a `StopIf`).
+    :param edited: Metadata of all edited values. Other values that show the same bytes may change too.
+    """
+
+    switched_ids: t.Set[int] = dataclasses.field(default_factory=lambda: set[int]())
+    keep_data: bool = False
+    allow_stop: bool = False
+    edited: t.List[GuiMetaData] = dataclasses.field(default_factory=lambda: list[GuiMetaData]())
+
+
+def is_unchanged(old: t.Any, new: t.Any, options: CompareOptions) -> bool:
+    """
+    Check if the new object has the same data as the old one, except of the
+    data in switched branches.
     """
     old_metadata = list(iter_gui_metadata(old))
     new_metadata = list(iter_gui_metadata(new))
@@ -51,11 +64,15 @@ def is_unchanged(old: t.Any, new: t.Any, switched_ids: t.Set[int], keep_data: bo
         old_m = old_by_construct.get(id(new_m["construct"]))
         if old_m is None or old_m.get("branch") is new_m.get("branch"):
             continue
-        if id(new_m.get("branch")) not in switched_ids:
+        if id(new_m.get("branch")) not in options.switched_ids:
             return False
-        return (not keep_data) or is_data_kept(old, new)
+        return (not options.keep_data) or is_data_kept(old, new)
 
     if _is_derived(old_metadata) or _is_derived(new_metadata):
+        return True
+    if old is None and any(isinstance(m["construct"], cs.Default) for m in new_metadata):
+        return True  # the value was removed by the user to get the default value
+    if _shows_edited_bytes(old_metadata, options.edited):
         return True
     if _is_none(old) or _is_none(new):
         return _is_none(old) and _is_none(new)
@@ -65,14 +82,12 @@ def is_unchanged(old: t.Any, new: t.Any, switched_ids: t.Set[int], keep_data: bo
     if old_fields is not None and new_fields is not None:
         old_names = list(old_fields)
         new_names = list(new_fields)
-        if allow_stop:
+        if options.allow_stop:
             old_names = old_names[: len(new_names)]
         if set(old_names) == set(new_names):
-            return all(is_unchanged(old_fields[n], new_fields[n], switched_ids, keep_data, allow_stop) for n in new_names)
+            return all(is_unchanged(old_fields[n], new_fields[n], options) for n in new_names)
     elif isinstance(old, list) and isinstance(new, list):
-        return len(old) == len(new) and all(
-            is_unchanged(o, n, switched_ids, keep_data, allow_stop) for o, n in zip(old, new)
-        )
+        return len(old) == len(new) and all(is_unchanged(o, n, options) for o, n in zip(old, new))
     elif _is_equal(old, new):
         return True
 
@@ -88,10 +103,17 @@ def is_data_kept(old: t.Any, new: t.Any) -> bool:
     if _is_none(old) or _is_none(new):
         return _is_none(old) and _is_none(new)
 
+    # The new branch may show a number as a label or as flags
+    if isinstance(old, int) and any(isinstance(m["construct"], _ENUMS) for m in new_metadata):
+        return _has_equal_binary(old, new, new_metadata[-1])
+
     old_fields = _get_fields(old)
     new_fields = _get_fields(new)
     if old_fields is not None and new_fields is not None:
-        return all(name in old_fields and is_data_kept(old_fields[name], value) for name, value in new_fields.items())
+        return all(
+            is_data_kept(old_fields[name], value) if name in old_fields else _needs_no_data(value)
+            for name, value in new_fields.items()
+        )
     if isinstance(old, list) and isinstance(new, list):
         return len(old) == len(new) and all(is_data_kept(o, n) for o, n in zip(old, new))
     if _is_equal(old, new):
@@ -104,6 +126,22 @@ def is_data_kept(old: t.Any, new: t.Any) -> bool:
 
 def _is_derived(metadata: t.List[GuiMetaData]) -> bool:
     return any(isinstance(m["construct"], _DERIVED) for m in metadata)
+
+
+def _needs_no_data(obj: t.Any) -> bool:
+    """Check if the object can be built without any data (eg. `cs.Default`)"""
+    metadata = get_gui_metadata(obj)
+    return _is_none(obj) or (metadata is not None and bool(metadata["construct"].flagbuildnone))
+
+
+def _shows_edited_bytes(metadata: t.List[GuiMetaData], edited: t.List[GuiMetaData]) -> bool:
+    """Check if a `cs.Pointer` refers to bytes that were edited at another place"""
+    if not any(isinstance(m["construct"], cs.Pointer) for m in metadata):
+        return False
+    start, end = metadata[-1]["byte_range"]
+    return any(
+        e["stream"] is metadata[-1]["stream"] and start < e["byte_range"][1] and e["byte_range"][0] < end for e in edited
+    )
 
 
 def _is_none(obj: t.Any) -> bool:

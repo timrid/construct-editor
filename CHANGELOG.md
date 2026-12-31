@@ -7,6 +7,7 @@
 - Fixed building after changing a value that decides the active branch of an `IfThenElse` or `Switch` (eg. a `choice` field). The object is kept if the new branch can build it, otherwise a default object of the new branch is created. If this is not possible without changing other data, the build error is shown and the binary data stays unchanged.
 - Fixed undo/redo in the `ConstructEditor`. The history was cleared after each successful build, so changes could not be undone. Undo now restores the exact binary data and redo builds it again.
 - Fixed building of `PrefixedArray`, which always failed.
+- Fixed "Set to default". The default value is now built immediately and the change can be undone.
 - Fixed metadata (eg. the byte range) of `Enum` values, if the same label occurs multiple times.
 - Fixed an error while reloading, if the list view is enabled for an array in an inactive branch.
 

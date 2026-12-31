@@ -10,7 +10,7 @@ import construct_editor.core.entries as entries
 from construct_editor.core.branch_switch import BranchLog, BranchSwitchError, use_branch_log
 from construct_editor.core.callbacks import CallbackList
 from construct_editor.core.model import ConstructEditorModel
-from construct_editor.core.obj_compare import is_unchanged
+from construct_editor.core.obj_compare import CompareOptions, is_unchanged
 from construct_editor.core.preprocessor import include_metadata
 
 
@@ -275,7 +275,11 @@ class ConstructEditor:
                     raise
             if binary != first_binary:
                 parsed = self._parse_or_raise(binary, contextkw)
-                is_stable = self._construct.build(parsed.root_obj, **contextkw) == binary
+                next_binary = self._construct.build(parsed.root_obj, **contextkw)
+                if next_binary != binary:
+                    # Calculated values may be different each time (eg. a nonce), but not the data
+                    next_parsed = self._parse_or_raise(next_binary, contextkw)
+                    is_stable = is_unchanged(parsed.root_obj, next_parsed.root_obj, CompareOptions())
         except Exception as e:
             raise BranchSwitchError(f"the binary data is not valid after switching the branch: {e}") from e
 
@@ -289,9 +293,12 @@ class ConstructEditor:
         return not self._model.has_lost_changes(new_root_obj) and is_unchanged(
             self._model.root_obj,
             new_root_obj,
-            switched_ids=build_log.get_switched_ids(),
-            keep_data=keep_data,
-            allow_stop=build_log.stop_seen,
+            CompareOptions(
+                switched_ids=build_log.get_switched_ids(),
+                keep_data=keep_data,
+                allow_stop=build_log.stop_seen,
+                edited=self._model.edited_metadata,
+            ),
         )
 
     def _has_same_branches_as_before(self, contextkw: t.Dict[str, t.Any]) -> bool:
@@ -399,12 +406,17 @@ class ConstructEditor:
         if self._is_busy:
             return
         self._is_busy = True
+        error: Exception | None = None
         try:
             while len(self._deferred_actions) > 0:
-                self._deferred_actions.pop(0)()
+                try:
+                    self._deferred_actions.pop(0)()
+                except Exception as e:
+                    error = error or e  # the other actions have to be executed anyway
         finally:
-            self._deferred_actions.clear()
             self._is_busy = False
+        if error is not None:
+            raise error
 
     @abc.abstractmethod
     def expand_entry(self, entry: entries.EntryConstruct):

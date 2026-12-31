@@ -9,7 +9,7 @@ import construct as cs
 
 from construct_editor.core.commands import Command, CommandProcessor
 from construct_editor.core.integer_format import IntegerFormat
-from construct_editor.core.preprocessor import add_gui_metadata, get_gui_metadata, iter_gui_metadata
+from construct_editor.core.preprocessor import GuiMetaData, add_gui_metadata, get_gui_metadata, iter_gui_metadata
 
 if t.TYPE_CHECKING:
     from construct_editor.core.entries import EntryConstruct
@@ -98,6 +98,9 @@ class ConstructEditorModel:
         self.binary: bytes | None = None
         self.pending_changes: t.Tuple[t.Tuple[EntryConstruct, t.Any], ...] = ()
 
+        # GUI metadata of all values that were changed since the last parsing
+        self.edited_metadata: t.List[GuiMetaData] = []
+
         # Function to parse a binary to a new root object
         self.parse_binary: t.Callable[[bytes], t.Any] | None = None
 
@@ -184,11 +187,15 @@ class ConstructEditorModel:
         self.root_version += 1
         self.binary = binary
         self.pending_changes = ()
+        self.edited_metadata = []
 
     def change_obj(self, entry: EntryConstruct, value: t.Any) -> None:
         """
         Change the object of an entry.
         """
+        metadata = get_gui_metadata(entry.obj)
+        if metadata is not None:
+            self.edited_metadata.append(metadata)
         entry.obj = value
         self.pending_changes = (*self.pending_changes, (entry, value))
 

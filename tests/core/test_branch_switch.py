@@ -739,6 +739,113 @@ def test_switch_result_with_dependencies(construct: t.Any, binary: str, path: st
     test_switch_result(construct, binary, path, value, expected)
 
 
+def _two_branches(old: t.Any, new: t.Any) -> t.Any:
+    return cs.Struct("s" / cs.Byte, "p" / cs.Switch(this.s, {0: old, 1: new}), "t" / cs.Byte)
+
+
+_ID_DATA = cs.Struct("id" / cs.Int16ub, "data" / cs.Bytes(2))
+
+
+@pytest.mark.parametrize(
+    "construct, binary, path, value, expected",
+    [
+        pytest.param(
+            _two_branches(_ID_DATA, cs.Struct("id" / cs.Int16ub, "data" / cs.Bytes(2), extra)),
+            "00 1234 aabb 77",
+            "s",
+            1,
+            f"01 1234 aabb {extra_binary} 77",
+            id=f"additional field {extra.name}",
+        )
+        for extra, extra_binary in [
+            ("computed" / cs.Computed(2), ""),
+            ("const" / cs.Const(b"X"), "58"),
+            ("default" / cs.Default(cs.Byte, 5), "05"),
+            ("rebuild" / cs.Rebuild(cs.Byte, cs.len_(this.data)), "02"),
+            ("tell" / cs.Tell, ""),
+            ("padding" / cs.Padding(1), "00"),
+        ]
+    ]
+    + [
+        pytest.param(
+            _two_branches(cs.Struct("v" / cs.Byte), cs.Struct("v" / enum)), "00 01 77", "s", 1, "01 01 77", id=type(enum).__name__
+        )
+        for enum in (cs.Enum(cs.Byte, X=1, Y=2), cs.FlagsEnum(cs.Byte, A=1, B=2))
+    ]
+    + [
+        pytest.param(
+            cs.Struct("raw" / cs.Pointer(0, cs.Byte), "s" / cs.Byte, "p" / cs.Switch(this.s, {0: _ID_DATA, 1: _ID_DATA})),
+            "00 1234 aabb",
+            "s",
+            1,
+            "01 1234 aabb",
+            id="Pointer to the selector",
+        ),
+        pytest.param(
+            cs.Struct(
+                "s" / cs.Byte,
+                "crc" / cs.Rebuild(cs.Pointer(6, cs.Byte), lambda ctx: 7),
+                "p" / cs.IfThenElse(this.s == 0, cs.Struct("a" / cs.Int16ub), cs.Struct("b" / cs.Int8ub, "c" / cs.Int8ub)),
+                "t" / cs.Byte,
+                "gap" / cs.Bytes(2),
+                "end" / cs.Byte,
+            ),
+            "00 1234 55 0000 07",
+            "s",
+            1,
+            "01 0000 55 0000 07",
+            id="Rebuild of a Pointer",
+        ),
+    ],
+)
+def test_switch_result_keeps_data(construct: t.Any, binary: str, path: str, value: t.Any, expected: str) -> None:
+    test_switch_result(construct, binary, path, value, expected)
+
+
+def test_set_selector_to_default() -> None:
+    payload = cs.IfThenElse(this.s == 0, cs.Struct("a" / cs.Byte), cs.Struct("b" / cs.Int16ub))
+    editor = _Editor(cs.Struct("s" / cs.Default(cs.Byte, 1), "p" / payload), _h("00 2a"))
+    editor.set_entry_to_default(editor.entry("s"))
+    assert editor.build_error is None
+    assert editor.binary == _h("01 0000")
+
+
+def test_switch_with_random_values() -> None:
+    counter = iter(range(256))
+    payload = cs.IfThenElse(this.s == 0, cs.Struct("a" / cs.Byte), cs.Struct("b" / cs.Int16ub))
+    construct = cs.Struct("s" / cs.Byte, "nonce" / cs.Rebuild(cs.Byte, lambda ctx: next(counter)), "p" / payload)
+    editor = _Editor(construct, _h("00 00 2a"))
+    editor.edit("s", 1)
+    assert editor.build_error is None
+    assert editor.binary[0] == 1
+    assert editor.binary[2:] == _h("0000")
+
+
+@pytest.mark.parametrize("payload", [cs.Array(this.n, cs.Byte), cs.Bytes(this.n)])
+def test_huge_default_is_refused(payload: t.Any) -> None:
+    editor = _Editor(cs.Struct("n" / cs.Int32ub, "s" / cs.Byte, "p" / cs.If(this.s == 1, payload)), _h("ffffffff 00"))
+    editor.edit("s", 1)
+    assert isinstance(editor.build_error, BranchSwitchError)
+    assert editor.binary == _h("ffffffff 00")
+
+
+def test_deferred_actions_are_executed_after_an_error() -> None:
+    editor = _Editor(cs.Struct("a" / cs.Byte), _h("01"))
+    editor.edit("a", 2)
+    editor.edit("a", 3)
+    nested = [editor.undo]
+
+    def listener(_: t.Any) -> None:
+        if nested:
+            nested.pop()()
+            raise RuntimeError("listener failed")
+
+    editor.on_root_obj_changed.append(listener)
+    with pytest.raises(RuntimeError, match="listener failed"):
+        editor.undo()
+    assert editor.binary == _h("01")
+
+
 def test_modified_context_does_not_switch() -> None:
     class Config:
         wide = True

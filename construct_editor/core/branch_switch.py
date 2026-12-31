@@ -41,6 +41,11 @@ class _DefaultType:
 
 DEFAULT = _DefaultType()
 
+# Limits for default values. Their size may depend on a field with an arbitrary
+# value, and huge values would block the editor.
+MAX_DEFAULT_ITEMS = 100_000
+MAX_DEFAULT_SIZE = 16 * 1024 * 1024
+
 
 class BranchLog:
     """
@@ -228,6 +233,8 @@ def _get_default_data(construct: t.Any, context: t.Any, path: str) -> t.Iterator
         yield bytes(64), True
         return
 
+    if size > MAX_DEFAULT_SIZE:
+        raise BranchSwitchError(f"default value is too large ({size} bytes)", path=path)
     yield bytes(size), False
     if isinstance(construct, cs.Validator) and size > 0:
         # eg. `OneOf`, for which zero is not valid
