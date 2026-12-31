@@ -4,6 +4,11 @@
 **Bugfixes:**
 - Fixed collapsed entries unexpectedly expanding after editing another entry when their hidden children were still expanded.
 - Fixed an "invalid item" error when editing an item below an `IfThenElse`, `Switch`, `Select`, `Optional` or `FocusedSeq`.
+- Fixed building after changing a value that decides the active branch of an `IfThenElse` or `Switch` (eg. a `choice` field). The object is kept if the new branch can build it, otherwise a default object of the new branch is created. If this is not possible, the build error is shown and no data is changed.
+- Fixed undo/redo in the `ConstructEditor`. The history was cleared after each successful build, so changes could not be undone. Undo and redo now also update the binary data.
+- Fixed conditions that depend on a `Computed` value while building. The outdated value from parsing was used.
+- Fixed metadata (eg. the byte range) of `Enum` values, if the same label occurs multiple times.
+- Fixed an error while reloading, if the list view is enabled for an array in an inactive branch.
 
 ## [0.2.0] - 2026-07-30
 **Breaking changes:**

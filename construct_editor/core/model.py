@@ -4,9 +4,11 @@ import abc
 import enum
 import typing as t
 
+import construct as cs
+
 from construct_editor.core.commands import Command, CommandProcessor
 from construct_editor.core.integer_format import IntegerFormat
-from construct_editor.core.preprocessor import add_gui_metadata, get_gui_metadata
+from construct_editor.core.preprocessor import IncludeGuiMetaData, add_gui_metadata, get_gui_metadata
 
 if t.TYPE_CHECKING:
     from construct_editor.core.entries import EntryConstruct
@@ -27,15 +29,50 @@ class ChangeValueCmd(Command):
         self.old_value = old_value
         self.new_value = new_value
 
+        # After each successful build the binary is parsed again, which creates a
+        # new root object. So the root object has to be restored too. It still
+        # contains everything that got lost while building (eg. the object of
+        # the previous branch of an `IfThenElse`).
+        self.root_obj = entry.model.root_obj
+
     def do(self) -> bool:
-        self.entry.obj = self.new_value
-        self.entry.model.on_value_changed(self.entry)
+        self._apply(self.new_value)
         return True
 
     def undo(self) -> bool:
-        self.entry.obj = self.old_value
-        self.entry.model.on_value_changed(self.entry)
+        self._apply(self.old_value)
         return True
+
+    def is_lost_in(self, root_obj: t.Any) -> bool:
+        """
+        Check if the new value is missing in the root object that was parsed
+        after building. This is only possible for values that are not written
+        to the binary data on their own (`cs.Peek`).
+        """
+        if not _is_peeked(self.entry):
+            return False
+        try:
+            return bool(self.entry.get_obj_from(root_obj) != self.new_value)
+        except Exception:
+            return True
+
+    def _apply(self, value: t.Any) -> None:
+        model = self.entry.model
+        model.root_obj = self.root_obj
+        self.entry.obj = value
+        model.on_value_changed(self.entry)
+
+
+def _is_peeked(entry: EntryConstruct | None) -> bool:
+    """Check if the entry itself or one of its parents is a `cs.Peek`"""
+    while entry is not None:
+        construct: t.Any = entry.construct
+        while isinstance(construct, (IncludeGuiMetaData, cs.Renamed)):
+            construct = construct.subcon
+        if isinstance(construct, cs.Peek):
+            return True
+        entry = entry.parent
+    return False
 
 
 class ConstructEditorModel:
@@ -114,6 +151,37 @@ class ConstructEditorModel:
         for entry in self._shown_entries:
             entry.visible_row = False
         self._shown_entries.clear()
+
+    def has_lost_changes(self, new_root_obj: t.Any) -> bool:
+        """
+        Check if a change of the current root object is missing in the new root object.
+        """
+        return any(
+            cmd.root_obj is self.root_obj and cmd.is_lost_in(new_root_obj)
+            for cmd in self.command_processor.get_done_commands()
+            if isinstance(cmd, ChangeValueCmd)
+        )
+
+    def is_active(self, entry: EntryConstruct) -> bool:
+        """
+        Check if an entry is part of the current data. This is not the case eg.
+        for entries in the inactive branch of an `IfThenElse`.
+        """
+        from construct_editor.core.entries import EntryIfThenElse, EntrySelect, EntrySwitch
+
+        try:
+            child = entry
+            parent = entry.parent
+            while parent is not None:
+                if isinstance(parent, (EntryIfThenElse, EntrySwitch, EntrySelect)):
+                    active_child = parent.get_active_subentry()
+                    if (active_child is not None) and (active_child is not child):
+                        return False
+                child, parent = parent, parent.parent
+            entry.obj
+        except Exception:
+            return False
+        return True
 
     def is_container(self, entry: EntryConstruct) -> bool:
         """

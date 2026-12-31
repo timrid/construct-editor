@@ -6,6 +6,7 @@ import typing as t
 import construct as cs
 
 import construct_editor.core.entries as entries
+from construct_editor.core.branch_switch import BranchSwitchError, record_branches
 from construct_editor.core.callbacks import CallbackList
 from construct_editor.core.model import ConstructEditorModel
 from construct_editor.core.preprocessor import include_metadata
@@ -132,6 +133,9 @@ class ConstructEditor:
 
         self._model.list_viewed_entries.clear()
 
+        # the commands belong to the entries of the previous construct
+        self._model.command_processor.clear_commands()
+
     def change_hide_protected(self, hide_protected: bool) -> None:
         """
         Show/hide protected entries.
@@ -144,33 +148,83 @@ class ConstructEditor:
         """
         Parse binary data to struct.
         """
-        try:
-            self._model.root_obj = self._construct.parse(binary, **contextkw)
-            self.show_parse_error_message(None, None)
-        except Exception as e:
-            self.show_parse_error_message(f"Error while parsing binary data: {type(e).__name__}\n{str(e)}", e)
-            self._model.root_obj = None
+        root_obj, error = self._try_parse(binary, contextkw)
 
         # clear all commands, when new data is set from external
         self._model.command_processor.clear_commands()
-        self.reload()
+        self._show_parsed_obj(root_obj, error)
 
     def build(self, **contextkw: t.Any) -> bytes:
         """
         Build binary data from struct.
         """
         try:
-            binary = self._construct.build(self._model.root_obj, **contextkw)
+            with record_branches() as build_log:
+                binary = self._construct.build(self._model.root_obj, **contextkw)
+
+            # Parse the build binary, so that constructs that parses from nothing
+            # are shown correctly (eg. cs.Peek, cs.Pointer).
+            with record_branches() as parse_log:
+                root_obj, parse_error = self._try_parse(binary, contextkw)
+
+            # Switching the branch of an `IfThenElse` or `Switch` discards data.
+            # So make sure that the result is really what the user has selected.
+            if build_log.has_switched:
+                if parse_error is not None:
+                    raise BranchSwitchError(
+                        f"the binary data cannot be parsed anymore after switching the branch: {parse_error}"
+                    ) from parse_error
+                if not build_log.is_confirmed_by(parse_log) or self._model.has_lost_changes(root_obj):
+                    raise BranchSwitchError(
+                        "the changed value selects another branch, but this selection is not part of the binary data"
+                    )
+
             self.show_build_error_message(None, None)
         except Exception as e:
             self.show_build_error_message(f"Error while building binary data: {type(e).__name__}\n{str(e)}", e)
             raise e
 
-        # Parse the build binary, so that constructs that parses from nothing
-        # are shown correctly (eg. cs.Peek, cs.Pointer).
-        self.parse(binary, **contextkw)
+        # The commands are kept, so that the change can still be undone.
+        self._show_parsed_obj(root_obj, parse_error)
 
         return binary
+
+    def _try_parse(self, binary: bytes, contextkw: t.Dict[str, t.Any]) -> t.Tuple[t.Any, Exception | None]:
+        try:
+            return self._construct.parse(binary, **contextkw), None
+        except Exception as e:
+            return None, e
+
+    def _show_parsed_obj(self, root_obj: t.Any, error: Exception | None) -> None:
+        self._model.root_obj = root_obj
+        if error is None:
+            self.show_parse_error_message(None, None)
+        else:
+            self.show_parse_error_message(f"Error while parsing binary data: {type(error).__name__}\n{str(error)}", error)
+        self.reload()
+
+    def undo(self) -> bool:
+        """
+        Undo the last change of a value.
+        """
+        if not self._model.command_processor.undo():
+            return False
+        self._on_history_changed()
+        return True
+
+    def redo(self) -> bool:
+        """
+        Redo the last undone change of a value.
+        """
+        if not self._model.command_processor.redo():
+            return False
+        self._on_history_changed()
+        return True
+
+    def _on_history_changed(self) -> None:
+        # The root object may be replaced by a previous one, so all rows have to be updated
+        self.reload()
+        self.on_root_obj_changed.fire(self._model.root_obj)
 
     @abc.abstractmethod
     def expand_entry(self, entry: entries.EntryConstruct):
@@ -343,6 +397,9 @@ class ConstructEditor:
         """
         column_count = 0
         for list_viewed_entry in self._model.list_viewed_entries:
+            # eg. the entry belongs to the inactive branch of an `IfThenElse`
+            if not self._model.is_active(list_viewed_entry):
+                continue
             if list_viewed_entry.subentries is None:
                 continue
             for subentry in list_viewed_entry.subentries:

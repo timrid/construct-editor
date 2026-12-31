@@ -602,11 +602,11 @@ class WxConstructEditor(wx.Panel, ConstructEditor):
 
         # Ctrl+Z
         elif event.ControlDown() and event.GetKeyCode() == ord("Z"):
-            self._model.command_processor.undo()
+            self.undo()
 
         # Ctrl+Y
         elif event.ControlDown() and event.GetKeyCode() == ord("Y"):
-            self._model.command_processor.redo()
+            self.redo()
 
         # Ctrl+C
         elif event.ControlDown() and event.GetKeyCode() == ord("C"):

@@ -227,14 +227,7 @@ class EntryConstruct(object):
     # default "obj" ###########################################################
     @property
     def obj(self) -> Any:
-        path = self.path
-        obj = self.model.root_obj
-        for p in path[1:]:
-            if isinstance(obj, dict) or isinstance(obj, cst.DataclassMixin):
-                obj = obj[p]
-            elif isinstance(obj, list):
-                obj = obj[int(p.strip("[]"))]
-        return obj
+        return self.get_obj_from(self.model.root_obj)
 
     @obj.setter
     def obj(self, val: Any):
@@ -250,6 +243,17 @@ class EntryConstruct(object):
             obj[path[-1]] = val
         elif isinstance(obj, list):
             obj[int(path[-1].strip("[]"))] = val
+
+    def get_obj_from(self, root_obj: Any) -> Any:
+        """Get the object of this entry from a specific root object"""
+        path = self.path
+        obj = root_obj
+        for p in path[1:]:
+            if isinstance(obj, dict) or isinstance(obj, cst.DataclassMixin):
+                obj = obj[p]
+            elif isinstance(obj, list):
+                obj = obj[int(p.strip("[]"))]
+        return obj
 
     # default "obj_str" #######################################################
     @property
@@ -642,7 +646,7 @@ class EntryIfThenElse(EntryConstruct):
     def construct(self) -> cs.IfThenElse[Any, Any]:
         return t.cast("cs.IfThenElse[Any, Any]", self._construct)
 
-    def _get_subentry(self) -> EntryConstruct | None:
+    def get_active_subentry(self) -> EntryConstruct | None:
         """Evaluate the conditional function to detect the type of the subentry"""
         obj = self.obj
         if obj is None:
@@ -661,7 +665,7 @@ class EntryIfThenElse(EntryConstruct):
 
     @property
     def obj_str(self) -> str:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return ""
         else:
@@ -669,7 +673,7 @@ class EntryIfThenElse(EntryConstruct):
 
     @property
     def typ_str(self) -> str:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return "IfThenElse"
         else:
@@ -677,7 +681,7 @@ class EntryIfThenElse(EntryConstruct):
 
     @property
     def subentries(self) -> List[EntryConstruct] | None:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return self._subentries
         else:
@@ -685,14 +689,14 @@ class EntryIfThenElse(EntryConstruct):
 
     @property
     def obj_view_settings(self) -> ObjViewSettings:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return ObjViewSettings_Default(self)
         else:
             return subentry.obj_view_settings
 
     def modify_context_menu(self, menu: ContextMenu):
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return
         else:
@@ -740,7 +744,7 @@ class EntrySwitch(EntryConstruct):
     def construct(self) -> cs.Switch[Any, Any]:
         return t.cast("cs.Switch[Any, Any]", self._construct)
 
-    def _get_subentry(self) -> EntryConstruct | None:
+    def get_active_subentry(self) -> EntryConstruct | None:
         """Evaluate the conditional function to detect the type of the subentry"""
         obj = self.obj
         if obj is None:
@@ -759,7 +763,7 @@ class EntrySwitch(EntryConstruct):
 
     @property
     def obj_str(self) -> str:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return ""
         else:
@@ -767,7 +771,7 @@ class EntrySwitch(EntryConstruct):
 
     @property
     def typ_str(self) -> str:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return "Switch"
         else:
@@ -775,7 +779,7 @@ class EntrySwitch(EntryConstruct):
 
     @property
     def subentries(self) -> List[EntryConstruct] | None:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return self._subentries
         else:
@@ -783,14 +787,14 @@ class EntrySwitch(EntryConstruct):
 
     @property
     def obj_view_settings(self) -> ObjViewSettings:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return ObjViewSettings_Default(self)
         else:
             return subentry.obj_view_settings
 
     def modify_context_menu(self, menu: ContextMenu):
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return
         else:
@@ -1239,7 +1243,7 @@ class EntryFocusedSeq(EntryConstruct):
     def construct(self) -> cs.FocusedSeq:
         return t.cast("cs.FocusedSeq", self._construct)
 
-    def _get_subentry(self) -> EntryConstruct | None:
+    def get_active_subentry(self) -> EntryConstruct | None:
         """Evaluate the conditional function to detect the type of the subentry"""
         obj = self.obj
         if obj is None:
@@ -1256,7 +1260,7 @@ class EntryFocusedSeq(EntryConstruct):
 
     @property
     def obj_str(self) -> str:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return ""
         else:
@@ -1264,7 +1268,7 @@ class EntryFocusedSeq(EntryConstruct):
 
     @property
     def typ_str(self) -> str:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return "FocusedSeq"
         else:
@@ -1272,7 +1276,7 @@ class EntryFocusedSeq(EntryConstruct):
 
     @property
     def subentries(self) -> List[EntryConstruct] | None:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return list(self._subentries.values())
         else:
@@ -1280,14 +1284,14 @@ class EntryFocusedSeq(EntryConstruct):
 
     @property
     def obj_view_settings(self) -> ObjViewSettings:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return ObjViewSettings_Default(self)
         else:
             return subentry.obj_view_settings
 
     def modify_context_menu(self, menu: ContextMenu):
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return
         else:
@@ -1324,7 +1328,7 @@ class EntrySelect(EntryConstruct):
     def construct(self) -> cs.Select:
         return t.cast("cs.Select", self._construct)
 
-    def _get_subentry(self) -> EntryConstruct | None:
+    def get_active_subentry(self) -> EntryConstruct | None:
         """Evaluate the conditional function to detect the type of the subentry"""
         obj = self.obj
         if obj is None:
@@ -1346,7 +1350,7 @@ class EntrySelect(EntryConstruct):
 
     @property
     def obj_str(self) -> str:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return ""
         else:
@@ -1354,7 +1358,7 @@ class EntrySelect(EntryConstruct):
 
     @property
     def typ_str(self) -> str:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return "Select"
         else:
@@ -1362,7 +1366,7 @@ class EntrySelect(EntryConstruct):
 
     @property
     def subentries(self) -> List[EntryConstruct] | None:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return list(self._subentries.values())
         else:
@@ -1370,14 +1374,14 @@ class EntrySelect(EntryConstruct):
 
     @property
     def obj_view_settings(self) -> ObjViewSettings:
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return ObjViewSettings_Default(self)
         else:
             return subentry.obj_view_settings
 
     def modify_context_menu(self, menu: ContextMenu):
-        subentry = self._get_subentry()
+        subentry = self.get_active_subentry()
         if subentry is None:
             return
         else:
