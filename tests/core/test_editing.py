@@ -5,6 +5,7 @@ from __future__ import annotations
 import typing as t
 
 import construct as cs
+import pytest
 
 from tests.core.headless_editor import HeadlessEditor, from_hex
 
@@ -27,3 +28,10 @@ def test_shared_enum_values_have_own_metadata() -> None:
         assert metadata is not None
         ranges.append(metadata["byte_range"])
     assert ranges == [(0, 1), (1, 2)]
+
+
+@pytest.mark.parametrize("option, rows", [(1, {"p", "p.a"}), (2, {"p"})])
+def test_select_below_conditional(option: int, rows: t.Set[str]) -> None:
+    payload = cs.If(this.s > 0, cs.Select(cs.Struct("a" / cs.Const(b"\x01")), cs.Byte))
+    editor = HeadlessEditor(cs.Struct("s" / cs.Byte, "p" / payload), bytes([1, option]))
+    assert set(editor.rows()) == {"", "s"} | rows

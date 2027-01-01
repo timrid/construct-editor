@@ -6,6 +6,7 @@
 - Fixed an "invalid item" error when editing an item below an `IfThenElse`, `Switch`, `Select`, `Optional` or `FocusedSeq`.
 - Fixed building of `PrefixedArray`, which always failed.
 - Fixed metadata (eg. the byte range) of `Enum` values, if the same label occurs multiple times.
+- Fixed an error while displaying a `Select` or `Optional` below an `IfThenElse` or `Switch`.
 
 ## [0.2.0] - 2026-07-30
 **Breaking changes:**

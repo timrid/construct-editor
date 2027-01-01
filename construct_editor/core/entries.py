@@ -26,6 +26,7 @@ from construct_editor.core.path import (
 from construct_editor.core.preprocessor import (
     GuiMetaData,
     IncludeGuiMetaData,
+    find_gui_metadata,
     get_gui_metadata,
 )
 
@@ -1330,7 +1331,8 @@ class EntrySelect(EntryConstruct):
         if obj is None:
             return None
 
-        metadata = get_gui_metadata(obj)
+        # the `cs.Select` may be nested in another construct (eg. `cs.IfThenElse`)
+        metadata = find_gui_metadata(obj, self.construct)
         if metadata is None:
             return None
 
@@ -1339,10 +1341,7 @@ class EntrySelect(EntryConstruct):
         metadata = metadata["child_gui_metadata"]
         if metadata is None:
             return None
-        if id(metadata["construct"]) not in self._subentries:
-            print("error")
-        subentry = self._subentries[id(metadata["construct"])]
-        return subentry
+        return self._subentries.get(id(metadata["construct"]))
 
     @property
     def obj_str(self) -> str:

@@ -60,6 +60,19 @@ def get_gui_metadata(obj: t.Any) -> GuiMetaData | None:
         return None
 
 
+def iter_gui_metadata(obj: t.Any) -> t.Iterator[GuiMetaData]:
+    """Iterate over the GUI metadata from the outermost to the innermost construct"""
+    metadata = get_gui_metadata(obj)
+    while metadata is not None:
+        yield metadata
+        metadata = metadata["child_gui_metadata"]
+
+
+def find_gui_metadata(obj: t.Any, construct: t.Any) -> GuiMetaData | None:
+    """Get the GUI metadata of a specific construct"""
+    return next((m for m in iter_gui_metadata(obj) if m["construct"] is construct), None)
+
+
 def add_gui_metadata(obj: t.Any, gui_metadata: GuiMetaData) -> t.Any:
     """
     Append the private field "__construct_editor_metadata__" to an object
