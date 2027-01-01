@@ -35,3 +35,17 @@ def test_select_below_conditional(option: int, rows: t.Set[str]) -> None:
     payload = cs.If(this.s > 0, cs.Select(cs.Struct("a" / cs.Const(b"\x01")), cs.Byte))
     editor = HeadlessEditor(cs.Struct("s" / cs.Byte, "p" / payload), bytes([1, option]))
     assert set(editor.rows()) == {"", "s"} | rows
+
+
+def test_list_view_of_inactive_branch() -> None:
+    element = cs.Struct("kind" / cs.Byte, "val" / cs.Switch(this.kind, {1: cs.Byte, 2: cs.Int16ub}))
+    cases: t.Any = {1: cs.Struct("items" / cs.Array(1, element)), 2: cs.Struct("status" / cs.Byte)}
+    editor = HeadlessEditor(cs.Struct("type" / cs.Byte, "msg" / cs.Switch(this.type, cases)), from_hex("01 01 11"))
+    editor.enable_list_view(editor.entry("msg.items"))
+
+    editor.parse(from_hex("02 07"))
+    assert editor.rows()["msg.status"] == "7"
+    assert editor._get_list_viewed_column_count() == 0  # pyright: ignore[reportPrivateUsage]
+
+    editor.parse(from_hex("01 01 11"))
+    assert editor._get_list_viewed_column_count() == 2  # pyright: ignore[reportPrivateUsage]

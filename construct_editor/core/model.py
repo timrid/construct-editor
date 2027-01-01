@@ -115,6 +115,27 @@ class ConstructEditorModel:
             entry.visible_row = False
         self._shown_entries.clear()
 
+    def is_active(self, entry: EntryConstruct) -> bool:
+        """
+        Check if an entry is part of the current data. This is not the case eg.
+        for entries in the inactive branch of an `IfThenElse`.
+        """
+        from construct_editor.core.entries import EntryIfThenElse, EntrySelect, EntrySwitch
+
+        try:
+            child = entry
+            parent = entry.parent
+            while parent is not None:
+                if isinstance(parent, (EntryIfThenElse, EntrySwitch, EntrySelect)):
+                    active_child = parent.get_active_subentry()
+                    if (active_child is not None) and (active_child is not child):
+                        return False
+                child, parent = parent, parent.parent
+            entry.obj
+        except Exception:
+            return False
+        return True
+
     def is_container(self, entry: EntryConstruct) -> bool:
         """
         Check if an entry is a container (contains children)

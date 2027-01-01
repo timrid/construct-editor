@@ -343,6 +343,9 @@ class ConstructEditor:
         """
         column_count = 0
         for list_viewed_entry in self._model.list_viewed_entries:
+            # eg. the entry belongs to the inactive branch of an `IfThenElse`
+            if not self._model.is_active(list_viewed_entry):
+                continue
             if list_viewed_entry.subentries is None:
                 continue
             for subentry in list_viewed_entry.subentries:
