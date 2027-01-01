@@ -10,6 +10,17 @@ import construct_typed as cst
 import wrapt
 from typing_extensions import NotRequired
 
+from construct_editor.core.branch_switch import (
+    DEFAULT,
+    MAX_DEFAULT_ITEMS,
+    BranchSwitchError,
+    TempStream,
+    build_default_value,
+    get_branch_log,
+    try_build,
+    use_branch_log,
+)
+
 
 class GuiMetaData(t.TypedDict):
     byte_range: t.Tuple[int, int]
@@ -148,11 +159,117 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
         """Parse the object. Returns the object and the active branch, if there is one."""
         return self.subcon._parsereport(stream, context, path), None  # type: ignore
 
-    def _build(self, obj, stream, context, path):
+    def _build(self, obj, stream, context, path) -> t.Any:
+        log = get_branch_log()
+        if log is None:
+            return self._build_obj(obj, stream, context, path)
+
+        log_state = log.get_state()
+        try:
+            if obj is DEFAULT:
+                return self._build_default(stream, context, path)
+            elif log.switching:
+                return self._build_switching(obj, stream, context, path)
+            else:
+                return self._build_obj(obj, stream, context, path)
+        except Exception as e:
+            if isinstance(e, cs.StopFieldError):
+                log.stop_seen = True
+            if isinstance(self.subcon, cs.Rebuild):
+                log.failed_rebuild_seen = True
+            # The error may be caught by a parent (eg. `cs.Select`)
+            log.restore_state(log_state)
+            raise
+
+    def _build_obj(self, obj, stream, context, path) -> t.Any:
         buildret = self.subcon._build(obj, stream, context, path)
         # Without an object the built value is needed in the context (eg. the
         # count of a `cs.PrefixedArray`)
         return buildret if obj is None else obj
+
+    def _build_switching(self, obj, stream, context, path) -> t.Any:
+        """
+        Build with the possibility to switch branches.
+
+        The return value is used in the context of the following constructs. So
+        it has to be the really built value (eg. the new value of a
+        `cs.Computed`), and not the maybe outdated one of `obj`.
+        """
+        constr: t.Any = self.subcon
+        if _is_plain_dataclass_struct(constr):
+            fields = constr._encode(obj, context, path)
+            buildret = constr.subcon._build(fields, stream, context, path)
+            return _update_dataclass(obj, fields, buildret)
+
+        if isinstance(constr, cs.Rebuild):
+            return self._build_rebuild(obj, stream, context, path)
+        if isinstance(constr, _RETURN_INPUT):
+            return self._build_and_parse(obj, stream, context, path)
+
+        buildret = constr._build(obj, stream, context, path)
+        if isinstance(constr, type(cs.Pass)):
+            return None
+        if buildret is None and not isinstance(constr, cs.Computed):
+            return obj
+        return buildret
+
+    def _build_default(self, stream, context, path) -> t.Any:
+        """Build the default value of this construct, because there is no object available"""
+        constr: t.Any = self.subcon
+
+        if isinstance(constr, cst.DataclassStruct):
+            if _is_plain_dataclass_struct(constr):
+                return constr._decode(constr.subcon._build(DEFAULT, stream, context, path), context, path)  # type: ignore
+            # the subclass may write additional data
+            obj = constr._decode(constr.subcon._build(DEFAULT, io.BytesIO(), context, path), context, path)  # type: ignore
+            constr._build(obj, stream, context, path)
+            return obj
+        elif isinstance(constr, cs.Struct):
+            fields = cs.Container((sc.name, DEFAULT) for sc in constr.subcons if sc.name)
+            return constr._build(fields, stream, context, path)
+        elif isinstance(constr, cs.Array):
+            count = cs.evaluate(constr.count, context)
+            if count > MAX_DEFAULT_ITEMS:
+                raise BranchSwitchError(f"too many default items ({count})", path=path)
+            return constr._build([DEFAULT] * count, stream, context, path)
+        elif isinstance(constr, cs.GreedyRange):
+            return constr._build([], stream, context, path)
+        elif isinstance(constr, cs.Peek):
+            return None
+        elif isinstance(constr, cs.Rebuild):
+            return self._build_rebuild(DEFAULT, stream, context, path)
+        elif isinstance(constr, _RETURN_INPUT):
+            return self._build_and_parse(DEFAULT, stream, context, path)
+        elif isinstance(constr, (cs.Const, cs.Default)):
+            return constr._build(None, stream, context, path)
+        elif isinstance(constr, (*_DEFAULT_PASSTHROUGH, *custom_subconstructs)):
+            return constr._build(DEFAULT, stream, context, path)
+        else:
+            return build_default_value(constr, stream, context, path)
+
+    def _build_rebuild(self, obj, stream, context, path) -> t.Any:
+        constr: t.Any = self.subcon
+        try:
+            return try_build(lambda s: constr._build(None, s, context, path), stream, path)
+        except Exception:
+            # The value may depend on objects that do not fit to the active
+            # branch yet. The correct value is calculated by the next build.
+            if obj is None or isinstance(obj, NoneWithGuiMetadata):
+                obj = DEFAULT
+            return constr.subcon._build(obj, stream, context, path)
+
+    def _build_and_parse(self, obj, stream, context, path) -> t.Any:
+        """Build constructs that only return their input and get the really built value by parsing"""
+        constr: t.Any = self.subcon
+        temp_stream = io.BytesIO()
+        constr._build(obj, temp_stream, context, path)
+        data = temp_stream.getvalue()
+        cs.stream_write(stream, data, len(data), path)
+        try:
+            with use_branch_log(None):
+                return constr._parsereport(io.BytesIO(data), context, path)
+        except Exception:
+            return None if obj is DEFAULT else obj
 
     # passthrought attribute access
     def __getattr__(self, name):
@@ -163,7 +280,9 @@ class IncludeGuiMetaDataConditional(IncludeGuiMetaData):
     """
     Include GUI metadata to the parsed object of a `cs.IfThenElse` or `cs.Switch`.
 
-    The metadata also contains the active branch.
+    If another branch than while parsing is active when building, the object is
+    kept if the new branch can build it. Otherwise the default value of the new
+    branch is built.
     """
 
     def _get_branch(self, context) -> t.Any:
@@ -181,11 +300,135 @@ class IncludeGuiMetaDataConditional(IncludeGuiMetaData):
         # The condition may have side effects (eg. reading from the stream), so
         # it should be evaluated only once.
         branch = self._get_branch(context)
-        if self._is_customized("_parse"):
-            obj = self.subcon._parsereport(stream, context, path)
-        else:
-            obj = branch._parsereport(stream, context, path)
+        log = get_branch_log()
+        log_state = log.get_state() if log is not None else None
+        if log is not None:
+            log.add(branch)
+
+        try:
+            if self._is_customized("_parse"):
+                obj = self.subcon._parsereport(stream, context, path)
+            else:
+                obj = branch._parsereport(stream, context, path)
+        except Exception:
+            # The error may be caught by a parent (eg. `cs.Select`)
+            if log is not None and log_state is not None:
+                log.restore_state(log_state)
+            raise
         return obj, branch
+
+    def _build_branch(self, branch, obj, stream, context, path) -> t.Any:
+        if self._is_customized("_build"):
+            return self.subcon._build(obj, stream, context, path)
+        return branch._build(obj, stream, context, path)
+
+    def _get_logged_branch(self, obj: t.Any, context: t.Any) -> t.Tuple[t.Any, bool]:
+        """Get and log the active branch. Also returns True, if the object belongs to another branch."""
+        branch = self._get_branch(context)
+        metadata = find_gui_metadata(obj, self.subcon)
+        parsed_branch = metadata.get("branch") if metadata is not None else None
+        switched = (parsed_branch is not None) and (parsed_branch is not branch)
+        log = get_branch_log()
+        if log is not None:
+            log.add(branch, switched)
+        return branch, switched
+
+    def _build_obj(self, obj, stream, context, path) -> t.Any:
+        branch, _ = self._get_logged_branch(obj, context)
+        buildret = self._build_branch(branch, obj, stream, context, path)
+        return buildret if obj is None else obj
+
+    def _build_default(self, stream, context, path) -> t.Any:
+        branch, _ = self._get_logged_branch(DEFAULT, context)
+        return self._build_branch(branch, DEFAULT, stream, context, path)
+
+    def _build_switching(self, obj, stream, context, path) -> t.Any:
+        branch, switched = self._get_logged_branch(obj, context)
+        if not switched:
+            return self._build_branch(branch, obj, stream, context, path)
+
+        # keep the data if possible
+        error: Exception | None = None
+        if not isinstance(obj, NoneWithGuiMetadata):
+            log = get_branch_log()
+            log_state = log.get_state() if log is not None else None
+            try:
+                return try_build(
+                    lambda s: self._build_branch(branch, obj, s, context, path),
+                    stream,
+                    path,
+                    lambda s, offset: self._check_data_is_kept(branch, obj, s, offset, context, path),
+                )
+            except (cs.StopFieldError, cs.ExplicitError):
+                raise
+            except Exception as e:
+                if log is not None and log_state is not None:
+                    log.restore_state(log_state)
+                error = e
+
+        def check_overwritten_data(temp_stream: io.BytesIO, offset: int) -> None:
+            # eg. by a `Pointer` with a default offset
+            if isinstance(temp_stream, TempStream) and temp_stream.has_changed_previous_data():
+                raise BranchSwitchError("other data would be overwritten", path=path)
+
+        try:
+            return try_build(
+                lambda s: self._build_branch(branch, DEFAULT, s, context, path),
+                stream,
+                path,
+                check_overwritten_data,
+            )
+        except (cs.StopFieldError, cs.ExplicitError):
+            raise
+        except Exception as e:
+            raise BranchSwitchError(
+                f"the object does not fit to the new branch and no default object can be created: {e}",
+                path=path,
+            ) from (error or e)
+
+    def _check_data_is_kept(self, branch, obj, stream: io.BytesIO, offset: int, context, path) -> None:
+        """Parse the built data again, to be sure that the new branch has not misinterpreted the object"""
+        from construct_editor.core.obj_compare import is_data_kept
+
+        end = stream.tell()
+        stream.seek(offset)
+        with use_branch_log(None):
+            new_obj = branch._parsereport(stream, context, path)
+        if stream.tell() != end or not is_data_kept(obj, new_obj):
+            raise BranchSwitchError("the object cannot be converted", path=path)
+
+
+def _is_plain_dataclass_struct(constr: t.Any) -> bool:
+    """Check for a `DataclassStruct` that is not customized by a subclass"""
+    return isinstance(constr, cst.DataclassStruct) and type(constr)._build is cst.DataclassStruct._build
+
+
+def _update_dataclass(obj: t.Any, old_fields: t.Dict[str, t.Any], new_fields: t.Any) -> t.Any:
+    """Create a copy of the dataclass object, if the build has changed some fields (eg. `cs.Computed`)"""
+    changed = {name: new_fields[name] for name in old_fields if new_fields.get(name) is not old_fields[name]}
+    if len(changed) == 0:
+        return obj
+    obj = copy.copy(obj)
+    for name, value in changed.items():
+        object.__setattr__(obj, name, value)
+    return obj
+
+
+# Constructs that return their input while building, and not the really built value
+_RETURN_INPUT = (cs.Select, cs.Tunnel, cs.Restreamed)
+
+# Constructs that pass the object to subcons, which are surrounded with `IncludeGuiMetaData`
+_DEFAULT_PASSTHROUGH = (
+    cs.Padded,
+    cs.Aligned,
+    cs.Pointer,
+    cs.Transformed,
+    cs.Prefixed,
+    cs.FixedSized,
+    cs.NullStripped,
+    cs.NullTerminated,
+    cs.FocusedSeq,
+)
 
 
 # #############################################################################

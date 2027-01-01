@@ -5,9 +5,11 @@ import dataclasses
 import enum
 import typing as t
 
+import construct as cs
+
 from construct_editor.core.commands import Command, CommandProcessor
 from construct_editor.core.integer_format import IntegerFormat
-from construct_editor.core.preprocessor import add_gui_metadata, get_gui_metadata
+from construct_editor.core.preprocessor import GuiMetaData, add_gui_metadata, get_gui_metadata, iter_gui_metadata
 
 if t.TYPE_CHECKING:
     from construct_editor.core.entries import EntryConstruct
@@ -67,6 +69,15 @@ class ModelState:
     pending_changes: t.Tuple[t.Tuple[EntryConstruct, t.Any], ...]
 
 
+def _is_peeked(entry: EntryConstruct | None) -> bool:
+    """Check if the object of the entry or one of its parents was parsed with `cs.Peek`"""
+    while entry is not None:
+        if any(isinstance(m["construct"], cs.Peek) for m in iter_gui_metadata(entry.obj)):
+            return True
+        entry = entry.parent
+    return False
+
+
 class ConstructEditorModel:
     """
     This model acts as a bridge between the DataViewCtrl and the dataclasses.
@@ -86,6 +97,9 @@ class ConstructEditorModel:
         # Binary from which the root object was parsed and all changes since then
         self.binary: bytes | None = None
         self.pending_changes: t.Tuple[t.Tuple[EntryConstruct, t.Any], ...] = ()
+
+        # GUI metadata of all values that were changed since the last parsing
+        self.edited_metadata: t.List[GuiMetaData] = []
 
         # Function to parse a binary to a new root object
         self.parse_binary: t.Callable[[bytes], t.Any] | None = None
@@ -173,11 +187,15 @@ class ConstructEditorModel:
         self.root_version += 1
         self.binary = binary
         self.pending_changes = ()
+        self.edited_metadata = []
 
     def change_obj(self, entry: EntryConstruct, value: t.Any) -> None:
         """
         Change the object of an entry.
         """
+        metadata = get_gui_metadata(entry.obj)
+        if metadata is not None:
+            self.edited_metadata.append(metadata)
         entry.obj = value
         self.pending_changes = (*self.pending_changes, (entry, value))
 
@@ -200,6 +218,20 @@ class ConstructEditorModel:
         for entry, value in state.pending_changes:
             self.change_obj(entry, value)
         return True
+
+    def has_lost_changes(self, new_root_obj: t.Any) -> bool:
+        """
+        Check if a pending change is missing in the root object that was parsed
+        after building. This is only possible for values that are not written
+        to the binary data on their own (`cs.Peek`).
+        """
+        for entry, _ in self.pending_changes:
+            try:
+                if _is_peeked(entry) and entry.get_obj_from(new_root_obj) != entry.obj:
+                    return True
+            except Exception:
+                continue  # the entry is not part of the data anymore
+        return False
 
     def is_active(self, entry: EntryConstruct) -> bool:
         """

@@ -11,6 +11,7 @@
 - Fixed undo/redo in the `ConstructEditor`. The history was cleared after each successful build, so changes could not be undone. Undo now restores the exact binary data and redo builds it again.
 - Fixed "Set to default". The default value is now built immediately and the change can be undone.
 - Fixed errors while displaying the rows of an `IfThenElse` or `Switch` after the condition has changed, but the build failed.
+- Fixed building after changing a value that decides the active branch of an `IfThenElse` or `Switch` (eg. a `choice` field). The object is kept if the new branch can build it, otherwise a default object of the new branch is created. If this is not possible without changing other data, the build error is shown and the binary data stays unchanged.
 
 ## [0.2.0] - 2026-07-30
 **Breaking changes:**

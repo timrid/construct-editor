@@ -228,14 +228,7 @@ class EntryConstruct(object):
     # default "obj" ###########################################################
     @property
     def obj(self) -> Any:
-        path = self.path
-        obj = self.model.root_obj
-        for p in path[1:]:
-            if isinstance(obj, dict) or isinstance(obj, cst.DataclassMixin):
-                obj = obj[p]
-            elif isinstance(obj, list):
-                obj = obj[int(p.strip("[]"))]
-        return obj
+        return self.get_obj_from(self.model.root_obj)
 
     @obj.setter
     def obj(self, val: Any):
@@ -251,6 +244,17 @@ class EntryConstruct(object):
             obj[path[-1]] = val
         elif isinstance(obj, list):
             obj[int(path[-1].strip("[]"))] = val
+
+    def get_obj_from(self, root_obj: Any) -> Any:
+        """Get the object of this entry from a specific root object"""
+        path = self.path
+        obj = root_obj
+        for p in path[1:]:
+            if isinstance(obj, dict) or isinstance(obj, cst.DataclassMixin):
+                obj = obj[p]
+            elif isinstance(obj, list):
+                obj = obj[int(p.strip("[]"))]
+        return obj
 
     # default "obj_str" #######################################################
     @property
