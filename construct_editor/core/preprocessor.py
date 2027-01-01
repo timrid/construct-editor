@@ -123,8 +123,10 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
         return add_gui_metadata(obj, gui_metadata)
 
     def _build(self, obj, stream, context, path):
-        _buildret = self.subcon._build(obj, stream, context, path)
-        return obj
+        buildret = self.subcon._build(obj, stream, context, path)
+        # Without an object the built value is needed in the context (eg. the
+        # count of a `cs.PrefixedArray`)
+        return buildret if obj is None else obj
 
     # passthrought attribute access
     def __getattr__(self, name):
