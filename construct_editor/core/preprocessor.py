@@ -82,6 +82,10 @@ def add_gui_metadata(obj: t.Any, gui_metadata: GuiMetaData) -> t.Any:
     elif obj_type is str:
         obj = StrWithGuiMetadata(obj)
         obj.__construct_editor_metadata__ = gui_metadata
+    elif obj_type is cs.EnumIntegerString:
+        # `cs.Enum` returns the same object for every occurrence of a label, so a copy is needed
+        obj = cs.EnumIntegerString.new(obj.intvalue, str(obj))
+        obj.__construct_editor_metadata__ = gui_metadata
     elif obj is None:
         obj = NoneWithGuiMetadata()
         obj.__construct_editor_metadata__ = gui_metadata
