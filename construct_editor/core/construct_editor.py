@@ -271,6 +271,13 @@ class ConstructEditor:
         self.reload()
         self.on_root_obj_changed.fire(self._model.root_obj)
 
+    def set_entry_to_default(self, entry: entries.EntryConstruct) -> None:
+        """
+        Set the value of an entry to its default value.
+        """
+        self._model.set_to_default(entry)
+        self._notify_root_obj_changed()
+
     def _notify_root_obj_changed(self) -> None:
         """
         Inform about a change that was made by the user.

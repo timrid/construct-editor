@@ -142,3 +142,15 @@ def test_deferred_actions_are_executed_after_an_error() -> None:
     with pytest.raises(RuntimeError, match="listener failed"):
         editor.undo()
     assert editor.binary == from_hex("01")
+
+
+def test_set_to_default() -> None:
+    editor = HeadlessEditor(cs.Struct("a" / cs.Byte, "b" / cs.Default(cs.Byte, 9)), from_hex("01 02"))
+    editor.edit("a", 5)
+    editor.set_entry_to_default(editor.entry("b"))
+    assert editor.binary == from_hex("05 09")
+    editor.edit("a", 6)
+    editor.undo()
+    assert editor.binary == from_hex("05 09")
+    editor.undo()
+    assert editor.binary == from_hex("05 02")
