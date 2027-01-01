@@ -653,6 +653,13 @@ class EntryIfThenElse(EntryConstruct):
         if metadata is None:
             return None
 
+        # The branch from parsing has to be used, because values of the context
+        # may have been edited since then.
+        own_metadata = find_gui_metadata(obj, self.construct)
+        branch = own_metadata.get("branch") if own_metadata is not None else None
+        if branch is not None:
+            return self._subentry_then if branch is self.construct.thensubcon else self._subentry_else
+
         ctx = metadata["context"]
         cond = evaluate(self.construct.condfunc, ctx)
         if cond:
@@ -750,6 +757,16 @@ class EntrySwitch(EntryConstruct):
         metadata = get_gui_metadata(obj)
         if metadata is None:
             return None
+
+        # The branch from parsing has to be used, because values of the context
+        # may have been edited since then.
+        own_metadata = find_gui_metadata(obj, self.construct)
+        branch = own_metadata.get("branch") if own_metadata is not None else None
+        for key, subcon in self.construct.cases.items():
+            if subcon is branch:
+                return self._subentry_cases[key]
+        if (branch is not None) and (branch is self.construct.default):
+            return self._subentry_default
 
         ctx = metadata["context"]
         key = evaluate(self.construct.keyfunc, ctx)

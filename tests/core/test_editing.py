@@ -154,3 +154,20 @@ def test_set_to_default() -> None:
     assert editor.binary == from_hex("05 09")
     editor.undo()
     assert editor.binary == from_hex("05 02")
+
+
+def test_rows_are_still_readable_after_a_failed_build() -> None:
+    # only the value 5 is valid, so the other branch cannot be built
+    only_five = cs.ExprAdapter(cs.Byte, lambda obj, ctx: {5: 5}[obj], lambda obj, ctx: {5: 5}[obj])
+    payload = cs.Switch(this.header.k, {0: cs.Struct("a" / cs.Byte), 1: cs.Struct("b" / only_five)})
+    editor = HeadlessEditor(cs.Struct("header" / cs.Struct("k" / cs.Byte), "p" / payload), from_hex("00 2a"))
+    editor.edit("header.k", 1)
+    assert editor.build_error is not None
+    assert editor.rows()["p.a"] == "42"
+
+
+def test_condition_is_evaluated_once() -> None:
+    payload = cs.IfThenElse(lambda ctx: ctx._io.read(1) == b"\x01", cs.Byte, cs.Int16ub)
+    construct = cs.Struct("s" / cs.Byte, "p" / payload, "t" / cs.Byte)
+    editor = HeadlessEditor(construct, from_hex("00 01 05 06 07"))
+    assert editor.rows() == {"": "", "s": "0", "p": "5", "t": "6"}

@@ -8,6 +8,7 @@ import typing as t
 import construct as cs
 import construct_typed as cst
 import wrapt
+from typing_extensions import NotRequired
 
 
 class GuiMetaData(t.TypedDict):
@@ -16,6 +17,8 @@ class GuiMetaData(t.TypedDict):
     context: cst.Context
     stream: io.BytesIO
     child_gui_metadata: GuiMetaData | None
+    # active branch, only available for `cs.IfThenElse` and `cs.Switch`
+    branch: NotRequired[cs.Construct[t.Any, t.Any]]
 
 
 class IntWithGuiMetadata(int):
@@ -119,7 +122,7 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
 
     def _parse(self, stream, context, path):
         offset_start = cs.stream_tell(stream, path)
-        obj = self.subcon._parsereport(stream, context, path)  # type: ignore
+        obj, branch = self._parse_obj(stream, context, path)
         offset_end = cs.stream_tell(stream, path)
 
         # Maybe the obj has already gui_metadata. Read it
@@ -136,8 +139,14 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
             stream=stream,
             child_gui_metadata=child_gui_metadata,
         )
+        if branch is not None:
+            gui_metadata["branch"] = branch
 
         return add_gui_metadata(obj, gui_metadata)
+
+    def _parse_obj(self, stream, context, path) -> t.Tuple[t.Any, t.Any | None]:
+        """Parse the object. Returns the object and the active branch, if there is one."""
+        return self.subcon._parsereport(stream, context, path), None  # type: ignore
 
     def _build(self, obj, stream, context, path):
         buildret = self.subcon._build(obj, stream, context, path)
@@ -148,6 +157,36 @@ class IncludeGuiMetaData(cst.Subconstruct[t.Any, t.Any, t.Any, t.Any]):
     # passthrought attribute access
     def __getattr__(self, name):
         return getattr(self.subcon, name)
+
+
+class IncludeGuiMetaDataConditional(IncludeGuiMetaData):
+    """
+    Include GUI metadata to the parsed object of a `cs.IfThenElse` or `cs.Switch`.
+
+    The metadata also contains the active branch.
+    """
+
+    def _get_branch(self, context) -> t.Any:
+        constr: t.Any = self.subcon
+        if isinstance(constr, cs.IfThenElse):
+            return constr.thensubcon if cs.evaluate(constr.condfunc, context) else constr.elsesubcon
+        return constr.cases.get(cs.evaluate(constr.keyfunc, context), constr.default)
+
+    def _is_customized(self, method: str) -> bool:
+        """Check if a subclass of `cs.IfThenElse` or `cs.Switch` has overridden the method"""
+        base: t.Any = cs.IfThenElse if isinstance(self.subcon, cs.IfThenElse) else cs.Switch
+        return getattr(type(self.subcon), method) is not getattr(base, method)
+
+    def _parse_obj(self, stream, context, path) -> t.Tuple[t.Any, t.Any | None]:
+        # The condition may have side effects (eg. reading from the stream), so
+        # it should be evaluated only once.
+        branch = self._get_branch(context)
+        if self._is_customized("_parse"):
+            obj = self.subcon._parsereport(stream, context, path)
+        else:
+            obj = branch._parsereport(stream, context, path)
+        return obj, branch
+
 
 # #############################################################################
 def include_metadata(
@@ -256,7 +295,7 @@ def include_metadata(
         constr = copy.copy(constr)  # constr is modified, so we have to make a copy
         constr.thensubcon = include_metadata(constr.thensubcon, bitwise)
         constr.elsesubcon = include_metadata(constr.elsesubcon, bitwise)
-        return IncludeGuiMetaData(constr, bitwise)
+        return IncludeGuiMetaDataConditional(constr, bitwise)
 
     # Switch ##################################################################
     elif isinstance(constr, cs.Switch):
@@ -267,7 +306,7 @@ def include_metadata(
         constr.cases = new_cases
         if constr.default is not None:  # type: ignore[reportUnnecessaryComparison]
             constr.default = include_metadata(constr.default, bitwise)
-        return IncludeGuiMetaData(constr, bitwise)
+        return IncludeGuiMetaDataConditional(constr, bitwise)
 
     # Checksum #################################################################
     elif isinstance(constr, cs.Checksum):
