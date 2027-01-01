@@ -49,3 +49,96 @@ def test_list_view_of_inactive_branch() -> None:
 
     editor.parse(from_hex("01 01 11"))
     assert editor._get_list_viewed_column_count() == 2  # pyright: ignore[reportPrivateUsage]
+
+
+def test_external_data_clears_history() -> None:
+    editor = HeadlessEditor(cs.Struct("a" / cs.Byte), from_hex("00"))
+    editor.edit("a", 1)
+    assert editor.model.command_processor.can_undo() is True
+    editor.parse(from_hex("05"))
+    assert editor.model.command_processor.can_undo() is False
+    editor.edit("a", 1)
+    editor.change_construct(cs.Struct("b" / cs.Byte))
+    assert editor.model.command_processor.can_undo() is False
+
+
+def test_changed_context_clears_history() -> None:
+    construct = cs.Struct("a" / cs.Byte, "crc" / cs.If(this._params.crc, cs.Byte), "b" / cs.Byte)
+    editor = HeadlessEditor(construct, from_hex("01 cc 02"), crc=True)
+    editor.contextkw = {"crc": False}
+    editor.edit("a", 5)
+    assert editor.binary == from_hex("05 02")
+    assert editor.model.command_processor.can_undo() is False
+
+
+def test_undo_restores_bytes_that_are_not_part_of_the_struct() -> None:
+    editor = HeadlessEditor(cs.Struct("a" / cs.Byte, "b" / cs.Byte), from_hex("01 02 aabbcc"))
+    editor.edit("a", 500)
+    assert editor.binary == from_hex("01 02 aabbcc")
+    editor.undo()
+    assert editor.build_error is None
+    assert editor.binary == from_hex("01 02 aabbcc")
+
+    editor.edit("a", 5)
+    assert editor.binary == from_hex("05 02")
+    editor.undo()
+    assert editor.binary == from_hex("01 02 aabbcc")
+    editor.redo()
+    assert editor.binary == from_hex("05 02")
+
+
+def test_undo_after_multiple_failed_builds() -> None:
+    editor = HeadlessEditor(cs.Struct("a" / cs.Byte, "b" / cs.Byte), from_hex("01 02"))
+    editor.edit("a", 500)
+    editor.edit("b", 7)
+    editor.edit("a", 3)
+    assert editor.binary == from_hex("03 07")
+    editor.undo()
+    assert editor.build_error is not None
+    assert editor.binary == from_hex("01 02")
+    assert editor.rows()["a"] == "500"
+    assert editor.rows()["b"] == "7"
+    editor.undo()
+    editor.undo()
+    assert editor.build_error is None
+    assert editor.rows()["b"] == "2"
+    assert editor.binary == from_hex("01 02")
+
+
+def test_unchanged_value_keeps_redo() -> None:
+    editor = HeadlessEditor(cs.Struct("a" / cs.Byte, "b" / cs.Byte), from_hex("01 02"))
+    editor.edit("a", 5)
+    editor.undo()
+    editor.edit("b", 2)
+    assert editor.model.command_processor.can_redo() is True
+
+
+def test_nested_undo_is_deferred() -> None:
+    editor = HeadlessEditor(cs.Struct("a" / cs.Byte), from_hex("01"))
+    editor.edit("a", 2)
+    editor.edit("a", 3)
+
+    nested = [editor.undo]
+    editor.on_root_obj_changed.append(lambda _: nested.pop()() if nested else None)
+    editor.undo()
+    assert editor.binary == from_hex("01")
+    editor.redo()
+    editor.redo()
+    assert editor.binary == from_hex("03")
+
+
+def test_deferred_actions_are_executed_after_an_error() -> None:
+    editor = HeadlessEditor(cs.Struct("a" / cs.Byte), from_hex("01"))
+    editor.edit("a", 2)
+    editor.edit("a", 3)
+    nested = [editor.undo]
+
+    def listener(_: t.Any) -> None:
+        if nested:
+            nested.pop()()
+            raise RuntimeError("listener failed")
+
+    editor.on_root_obj_changed.append(listener)
+    with pytest.raises(RuntimeError, match="listener failed"):
+        editor.undo()
+    assert editor.binary == from_hex("01")

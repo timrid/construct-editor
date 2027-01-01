@@ -117,6 +117,17 @@ def test_undo_in_previous_branch_of_nested_switch(wx_harness: WxTestHarness) -> 
     assert panel.root_obj.p.na.v == 0x2A
 
 
+def test_undo_shows_the_previous_binary_if_changes_cannot_be_built(wx_harness: WxTestHarness) -> None:
+    panel = _make_panel(wx_harness, cs.Struct("a" / cs.Byte, "b" / cs.Byte), b"\x01\x02")
+    _edit(wx_harness, panel, _find_row(panel, "a"), 500)
+    _edit(wx_harness, panel, _find_row(panel, "a"), 3)
+    assert panel.binary == b"\x03\x02"
+
+    panel.construct_editor.undo()
+    assert panel.binary == b"\x01\x02"
+    assert panel.root_obj.a == 500
+
+
 def test_nested_condition_in_inactive_branch(wx_harness: WxTestHarness) -> None:
     inner = cs.Struct("kind" / cs.Byte, "inner" / cs.If(cs.this.kind == 1, cs.Byte))
     construct = cs.Struct("has" / cs.Byte, "opt" / cs.If(cs.this.has == 1, inner))

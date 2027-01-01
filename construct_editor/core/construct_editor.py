@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import dataclasses
 import typing as t
 
 import construct as cs
@@ -11,9 +12,29 @@ from construct_editor.core.model import ConstructEditorModel
 from construct_editor.core.preprocessor import include_metadata
 
 
+@dataclasses.dataclass
+class _ParsedBinary:
+    binary: bytes
+    root_obj: t.Any
+    error: Exception | None
+    contextkw: t.Dict[str, t.Any]
+
+
 class ConstructEditor:
     def __init__(self, construct: cs.Construct[t.Any, t.Any], model: ConstructEditorModel):
         self._model = model
+        self._model.parse_binary = self._parse_restored_binary
+
+        # Context of the last parsing
+        self._contextkw: t.Dict[str, t.Any] = {}
+
+        # Actions are not executed nested, because the view may process events
+        # (eg. a pressed key) while it is updated.
+        self._is_busy = False
+        self._deferred_actions: t.List[t.Callable[[], None]] = []
+
+        # The binary of the model is up to date and has not to be built again
+        self._is_binary_restored = False
 
         self.change_construct(construct)
 
@@ -132,6 +153,9 @@ class ConstructEditor:
 
         self._model.list_viewed_entries.clear()
 
+        # the commands belong to the entries of the previous construct
+        self._model.command_processor.clear_commands()
+
     def change_hide_protected(self, hide_protected: bool) -> None:
         """
         Show/hide protected entries.
@@ -144,21 +168,27 @@ class ConstructEditor:
         """
         Parse binary data to struct.
         """
-        try:
-            self._model.root_obj = self._construct.parse(binary, **contextkw)
-            self.show_parse_error_message(None, None)
-        except Exception as e:
-            self.show_parse_error_message(f"Error while parsing binary data: {type(e).__name__}\n{str(e)}", e)
-            self._model.root_obj = None
+        parsed = self._try_parse(binary, contextkw)
 
         # clear all commands, when new data is set from external
         self._model.command_processor.clear_commands()
-        self.reload()
+        self._show_parsed_binary(parsed)
 
     def build(self, **contextkw: t.Any) -> bytes:
         """
         Build binary data from struct.
         """
+        model = self._model
+        if (
+            self._is_binary_restored
+            and model.binary is not None
+            and len(model.pending_changes) == 0
+            and self._is_same_context(contextkw)
+        ):
+            # Building again would drop data, that is not part of the struct (eg. the content of a `cs.Padding`)
+            self.show_build_error_message(None, None)
+            return model.binary
+
         try:
             binary = self._construct.build(self._model.root_obj, **contextkw)
             self.show_build_error_message(None, None)
@@ -166,11 +196,106 @@ class ConstructEditor:
             self.show_build_error_message(f"Error while building binary data: {type(e).__name__}\n{str(e)}", e)
             raise e
 
+        # The commands are kept, so that the change can still be undone. But the
+        # previous binaries cannot be parsed with another context.
+        if not self._is_same_context(contextkw):
+            model.command_processor.clear_commands()
+
         # Parse the build binary, so that constructs that parses from nothing
         # are shown correctly (eg. cs.Peek, cs.Pointer).
-        self.parse(binary, **contextkw)
+        self._show_parsed_binary(self._try_parse(binary, contextkw))
 
         return binary
+
+    def _is_same_context(self, contextkw: t.Dict[str, t.Any]) -> bool:
+        """
+        Check if the context is the same as for the last parsing.
+        """
+        old = self._contextkw
+        try:
+            return old.keys() == contextkw.keys() and all(old[k] is v or bool(old[k] == v) for k, v in contextkw.items())
+        except Exception:
+            return False
+
+    def _try_parse(self, binary: bytes, contextkw: t.Dict[str, t.Any]) -> _ParsedBinary:
+        root_obj: t.Any = None
+        error: Exception | None = None
+        try:
+            root_obj = self._construct.parse(binary, **contextkw)
+        except Exception as e:
+            error = e
+        return _ParsedBinary(binary, root_obj, error, contextkw)
+
+    def _show_parsed_binary(self, parsed: _ParsedBinary) -> None:
+        self._contextkw = parsed.contextkw
+        self._model.set_root_obj(parsed.root_obj, bytes(parsed.binary))
+        self._show_parse_error(parsed.error)
+        self.reload()
+
+    def _show_parse_error(self, error: Exception | None) -> None:
+        if error is None:
+            self.show_parse_error_message(None, None)
+        else:
+            self.show_parse_error_message(f"Error while parsing binary data: {type(error).__name__}\n{str(error)}", error)
+
+    def _parse_restored_binary(self, binary: bytes) -> t.Any:
+        parsed = self._try_parse(binary, self._contextkw)
+        self._show_parse_error(parsed.error)
+        return parsed.root_obj
+
+    def undo(self) -> None:
+        """
+        Undo the last change of a value.
+        """
+        self._run_exclusive(self._undo)
+
+    def redo(self) -> None:
+        """
+        Redo the last undone change of a value.
+        """
+        self._run_exclusive(self._redo)
+
+    def _undo(self) -> None:
+        if not self._model.command_processor.undo():
+            return
+        self.reload()
+        self._is_binary_restored = True
+        try:
+            self.on_root_obj_changed.fire(self._model.root_obj)
+        finally:
+            self._is_binary_restored = False
+
+    def _redo(self) -> None:
+        if not self._model.command_processor.redo():
+            return
+        self.reload()
+        self.on_root_obj_changed.fire(self._model.root_obj)
+
+    def _notify_root_obj_changed(self) -> None:
+        """
+        Inform about a change that was made by the user.
+        """
+        self._run_exclusive(lambda: self.on_root_obj_changed.fire(self._model.root_obj))
+
+    def _run_exclusive(self, action: t.Callable[[], None]) -> None:
+        """
+        Run the action, or defer it until the currently running one is finished.
+        """
+        self._deferred_actions.append(action)
+        if self._is_busy:
+            return
+        self._is_busy = True
+        error: Exception | None = None
+        try:
+            while len(self._deferred_actions) > 0:
+                try:
+                    self._deferred_actions.pop(0)()
+                except Exception as e:
+                    error = error or e  # the other actions have to be executed anyway
+        finally:
+            self._is_busy = False
+        if error is not None:
+            raise error
 
     @abc.abstractmethod
     def expand_entry(self, entry: entries.EntryConstruct):

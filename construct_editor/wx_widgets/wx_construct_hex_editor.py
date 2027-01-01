@@ -253,7 +253,11 @@ class WxConstructHexEditor(wx.Panel):
             self.hex_panel.hex_editor.binary = binary
             self._on_entry_selected(self.construct_editor.get_selected_entry())
         except Exception:
-            pass  # ignore errors, because they are already shown in the gui
+            # The error is already shown in the gui. After an undo the previous
+            # binary has to be shown, even if there are changes that cannot be built.
+            previous_binary = self.construct_editor.model.binary
+            if previous_binary is not None and previous_binary != bytes(self.hex_panel.hex_editor.binary):
+                self.hex_panel.hex_editor.binary = previous_binary
         finally:
             self.Thaw()
             self._converting = False

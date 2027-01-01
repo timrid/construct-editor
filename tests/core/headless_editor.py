@@ -31,7 +31,7 @@ class HeadlessEditor(ConstructEditor):
         try:
             self.binary = self.build(**self.contextkw)
         except Exception:
-            pass  # the error is available in `build_error`
+            self.binary = self.model.binary or self.binary
 
     def reload(self) -> None:
         self.model.reset_visible_rows()

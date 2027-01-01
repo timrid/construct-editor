@@ -8,6 +8,7 @@
 - Fixed metadata (eg. the byte range) of `Enum` values, if the same label occurs multiple times.
 - Fixed an error while displaying a `Select` or `Optional` below an `IfThenElse` or `Switch`.
 - Fixed an error while reloading, if the list view is enabled for an array in an inactive branch.
+- Fixed undo/redo in the `ConstructEditor`. The history was cleared after each successful build, so changes could not be undone. Undo now restores the exact binary data and redo builds it again.
 
 ## [0.2.0] - 2026-07-30
 **Breaking changes:**

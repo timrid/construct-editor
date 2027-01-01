@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import dataclasses
 import enum
 import typing as t
 
@@ -27,15 +28,43 @@ class ChangeValueCmd(Command):
         self.old_value = old_value
         self.new_value = new_value
 
+        self._root_version: int | None = None
+        self._state_before: ModelState | None = None
+
     def do(self) -> bool:
-        self.entry.obj = self.new_value
-        self.entry.model.on_value_changed(self.entry)
+        model = self.entry.model
+        self._root_version = model.root_version
+        self._state_before = model.get_state()
+        model.change_obj(self.entry, self.new_value)
+        model.on_value_changed(self.entry)
         return True
 
     def undo(self) -> bool:
-        self.entry.obj = self.old_value
-        self.entry.model.on_value_changed(self.entry)
+        model = self.entry.model
+        if self._state_before is None:
+            return False
+
+        if model.root_version == self._root_version:
+            self.entry.obj = self.old_value
+            model.pending_changes = self._state_before.pending_changes
+        elif not model.restore_state(self._state_before):
+            return False
+        model.on_value_changed(self.entry)
         return True
+
+
+@dataclasses.dataclass(frozen=True)
+class ModelState:
+    """
+    State of the data in the model.
+
+    After each successful build the binary is parsed again, which creates a new
+    root object. So the binary is saved, from which the root object can be
+    restored without any loss.
+    """
+
+    binary: bytes | None
+    pending_changes: t.Tuple[t.Tuple[EntryConstruct, t.Any], ...]
 
 
 class ConstructEditorModel:
@@ -49,7 +78,17 @@ class ConstructEditorModel:
 
     def __init__(self):
         self.root_entry: EntryConstruct | None = None
-        self.root_obj: t.Any | None = None
+        self._root_obj: t.Any | None = None
+
+        # Changes with every new root object
+        self.root_version = 0
+
+        # Binary from which the root object was parsed and all changes since then
+        self.binary: bytes | None = None
+        self.pending_changes: t.Tuple[t.Tuple[EntryConstruct, t.Any], ...] = ()
+
+        # Function to parse a binary to a new root object
+        self.parse_binary: t.Callable[[bytes], t.Any] | None = None
 
         # Modelwide flag, if hidden entries should be shown (hidden means starting with an underscore)
         self.hide_protected = True
@@ -114,6 +153,47 @@ class ConstructEditorModel:
         for entry in self._shown_entries:
             entry.visible_row = False
         self._shown_entries.clear()
+
+    @property
+    def root_obj(self) -> t.Any | None:
+        """
+        Root object that is displayed.
+        """
+        return self._root_obj
+
+    @root_obj.setter
+    def root_obj(self, root_obj: t.Any | None) -> None:
+        self.set_root_obj(root_obj, None)
+
+    def set_root_obj(self, root_obj: t.Any | None, binary: bytes | None) -> None:
+        """
+        Set a new root object and the binary from which it was parsed.
+        """
+        self._root_obj = root_obj
+        self.root_version += 1
+        self.binary = binary
+        self.pending_changes = ()
+
+    def change_obj(self, entry: EntryConstruct, value: t.Any) -> None:
+        """
+        Change the object of an entry.
+        """
+        entry.obj = value
+        self.pending_changes = (*self.pending_changes, (entry, value))
+
+    def get_state(self) -> ModelState:
+        return ModelState(self.binary, self.pending_changes)
+
+    def restore_state(self, state: ModelState) -> bool:
+        """
+        Restore the data of a previous state. Returns False if this is not possible.
+        """
+        if state.binary is None or self.parse_binary is None:
+            return False
+        self.set_root_obj(self.parse_binary(state.binary), state.binary)
+        for entry, value in state.pending_changes:
+            self.change_obj(entry, value)
+        return True
 
     def is_active(self, entry: EntryConstruct) -> bool:
         """
@@ -205,6 +285,15 @@ class ConstructEditorModel:
         metadata = get_gui_metadata(current_value)
         if metadata is not None:
             new_value = add_gui_metadata(new_value, metadata)
+
+        # Nothing to do, if the value was only opened and closed again. Floats and
+        # mutable objects are excluded, because they cannot be compared reliably.
+        if (
+            type(new_value) is type(current_value)
+            and isinstance(new_value, (int, str, bytes, enum.Enum))
+            and new_value == current_value
+        ):
+            return
 
         cmd = ChangeValueCmd(entry, current_value, new_value)
         self.command_processor.submit(cmd)
