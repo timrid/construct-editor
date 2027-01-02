@@ -1,14 +1,33 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import enum
 import io
 import typing as t
+from contextvars import ContextVar
 
 import construct as cs
 import construct_typed as cst
 import wrapt
 from typing_extensions import NotRequired
+
+# Maximum size of a zeroed object that is created for a switched branch
+MAX_ZEROED_SIZE = 1024 * 1024
+
+# Collects the paths of all conditionals that have switched their branch while building
+_switched_paths: ContextVar[t.List[str] | None] = ContextVar("switched_paths", default=None)
+
+
+@contextlib.contextmanager
+def log_switched_branches() -> t.Generator[t.List[str], None, None]:
+    """Get the paths of all conditionals that switch their branch while building"""
+    paths: t.List[str] = []
+    token = _switched_paths.set(paths)
+    try:
+        yield paths
+    finally:
+        _switched_paths.reset(token)
 
 
 class GuiMetaData(t.TypedDict):
@@ -163,7 +182,9 @@ class IncludeGuiMetaDataConditional(IncludeGuiMetaData):
     """
     Include GUI metadata to the parsed object of a `cs.IfThenElse` or `cs.Switch`.
 
-    The metadata also contains the active branch.
+    The metadata also contains the active branch. If another branch is active
+    while building, the object is kept if it fits to the new branch. Otherwise it
+    is replaced by a zeroed object.
     """
 
     def _get_branch(self, context) -> t.Any:
@@ -186,6 +207,40 @@ class IncludeGuiMetaDataConditional(IncludeGuiMetaData):
         else:
             obj = branch._parsereport(stream, context, path)
         return obj, branch
+
+    def _build(self, obj, stream, context, path) -> t.Any:
+        metadata = find_gui_metadata(obj, self.subcon)
+        parsed_branch = metadata.get("branch") if metadata is not None else None
+        if parsed_branch is not None:
+            branch = self._get_branch(context)
+            if branch is not parsed_branch:
+                switched_paths = _switched_paths.get()
+                if switched_paths is not None:
+                    switched_paths.append(path)
+                if not self._fits_to_branch(obj, branch, context, path):
+                    obj = self._create_zeroed_obj(branch, context, path)
+        return super()._build(obj, stream, context, path)
+
+    def _fits_to_branch(self, obj, branch, context, path) -> bool:
+        """Check if the branch can build the object without changing it"""
+        try:
+            stream = io.BytesIO()
+            branch._build(obj, stream, context, path)
+            stream.seek(0)
+            return bool(branch._parsereport(stream, context, path) == obj)
+        except Exception:
+            return False
+
+    def _create_zeroed_obj(self, branch, context, path) -> t.Any:
+        try:
+            size = branch._sizeof(context, path)
+            if size > MAX_ZEROED_SIZE:
+                raise cs.SizeofError(f"{size} bytes are too large", path=path)
+            return branch._parsereport(io.BytesIO(bytes(size)), context, path)
+        except cs.StopFieldError:
+            raise
+        except Exception as e:
+            raise cs.ConstructError(f"cannot create a zeroed object for the new branch: {e}", path=path) from e
 
 
 # #############################################################################

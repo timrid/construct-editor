@@ -75,15 +75,17 @@ def test_edit_after_structure_was_shown_without_data(wx_harness: WxTestHarness, 
 
 
 def test_edit_displayed_row_after_failed_build(wx_harness: WxTestHarness) -> None:
+    # only the value 5 is valid, so no default object can be created
+    only_five = cs.ExprAdapter(cs.Byte, lambda obj, ctx: {5: 5}[obj], lambda obj, ctx: {5: 5}[obj])
     construct = cs.Struct(
         "header" / cs.Struct("wide" / cs.Byte),
-        "body" / cs.IfThenElse(cs.this.header.wide == 1, cs.Struct("v" / cs.Int16ub), cs.Struct("v" / cs.Byte)),
+        "body" / cs.IfThenElse(cs.this.header.wide == 1, cs.Struct("v" / cs.Int16ub), cs.Struct("v" / only_five)),
     )
     panel = _make_panel(wx_harness, construct, b"\x01\x03\xe8")
     body = _find_row(panel, "body")
     displayed_v = _find_row(panel, "body", "v")
 
-    # 1000 does not fit into a Byte, so the build fails and the old rows stay
+    # 1000 is not valid in the new branch, so the build fails and the old rows stay
     _edit(wx_harness, panel, _find_row(panel, "header", "wide"), 0)
     assert panel.binary == b"\x01\x03\xe8"
 
@@ -106,15 +108,38 @@ def test_undo_in_previous_branch_of_nested_switch(wx_harness: WxTestHarness) -> 
     k = _find_row(panel, "header", "k")
     displayed_v = _find_row(panel, "p", "na", "v")
 
-    _edit(wx_harness, panel, k, 1)  # the build fails, because "nb" is missing
     _edit(wx_harness, panel, displayed_v, 7)
+    _edit(wx_harness, panel, k, 1)
+    assert panel.binary == b"\x01\x00"
+    _edit(wx_harness, panel, _find_row(panel, "p", "nb", "v"), 9)
     panel.model.integer_format = IntegerFormat.Hex
     panel.construct_editor.reload()
-    panel.model.command_processor.undo()
-    panel.model.command_processor.undo()
 
+    panel.construct_editor.undo()
+    assert panel.binary == b"\x01\x00"
+    panel.construct_editor.undo()
+    assert panel.binary == b"\x00\x07"
+    panel.construct_editor.undo()
+    assert panel.binary == b"\x00\x2a"
     assert panel.root_obj.header.k == 0
     assert panel.root_obj.p.na.v == 0x2A
+
+    panel.construct_editor.redo()
+    panel.construct_editor.redo()
+    assert panel.binary == b"\x01\x00"
+    assert _find_row(panel, "p", "nb", "v").visible_row is True
+
+
+def test_list_view_in_previous_branch(wx_harness: WxTestHarness) -> None:
+    element = cs.Struct("kind" / cs.Byte, "val" / cs.Switch(cs.this.kind, {1: cs.Byte, 2: cs.Int16ub}))
+    cases: t.Any = {1: cs.Struct("items" / cs.Array(2, element)), 2: cs.Struct("status" / cs.Byte)}
+    construct = cs.Struct("type" / cs.Byte, "seq" / cs.Byte, "msg" / cs.Switch(cs.this.type, cases))
+    panel = _make_panel(wx_harness, construct, b"\x01\x07\x01\x11\x02\x22\x33")
+    panel.construct_editor.enable_list_view(_find_row(panel, "msg", "items"))
+
+    _edit(wx_harness, panel, _find_row(panel, "type"), 2)
+    _edit(wx_harness, panel, _find_row(panel, "seq"), 9)
+    assert panel.binary == b"\x02\x09\x00"
 
 
 def test_undo_shows_the_previous_binary_if_changes_cannot_be_built(wx_harness: WxTestHarness) -> None:

@@ -9,7 +9,7 @@ import construct as cs
 import construct_editor.core.entries as entries
 from construct_editor.core.callbacks import CallbackList
 from construct_editor.core.model import ConstructEditorModel
-from construct_editor.core.preprocessor import include_metadata
+from construct_editor.core.preprocessor import include_metadata, log_switched_branches
 
 
 @dataclasses.dataclass
@@ -190,7 +190,7 @@ class ConstructEditor:
             return model.binary
 
         try:
-            binary = self._construct.build(self._model.root_obj, **contextkw)
+            parsed = self._build_and_parse(contextkw)
             self.show_build_error_message(None, None)
         except Exception as e:
             self.show_build_error_message(f"Error while building binary data: {type(e).__name__}\n{str(e)}", e)
@@ -201,11 +201,28 @@ class ConstructEditor:
         if not self._is_same_context(contextkw):
             model.command_processor.clear_commands()
 
-        # Parse the build binary, so that constructs that parses from nothing
-        # are shown correctly (eg. cs.Peek, cs.Pointer).
-        self._show_parsed_binary(self._try_parse(binary, contextkw))
+        self._show_parsed_binary(parsed)
 
-        return binary
+        return parsed.binary
+
+    def _build_and_parse(self, contextkw: t.Dict[str, t.Any]) -> _ParsedBinary:
+        """
+        Build the root object and parse the binary again, so that constructs that
+        parses from nothing are shown correctly (eg. cs.Peek, cs.Pointer).
+        """
+        with log_switched_branches() as switched_paths:
+            binary = self._construct.build(self._model.root_obj, **contextkw)
+        parsed = self._try_parse(binary, contextkw)
+        if len(switched_paths) == 0 or parsed.error is not None:
+            return parsed
+
+        # Values in front of a switched branch may depend on its new object (eg. a
+        # length calculated by `cs.Rebuild`), so they have to be built again.
+        try:
+            parsed_again = self._try_parse(self._construct.build(parsed.root_obj, **contextkw), contextkw)
+        except Exception:
+            return parsed  # eg. fields are missing due to a `cs.StopIf`
+        return parsed if parsed_again.error is not None else parsed_again
 
     def _is_same_context(self, contextkw: t.Dict[str, t.Any]) -> bool:
         """
